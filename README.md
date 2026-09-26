@@ -59,7 +59,8 @@ Por utilizar [Módulos ES (ESM)](https://developer.mozilla.org/en-US/docs/Web/Ja
 * **Post-Processing:** `EffectComposer`, `UnrealBloomPass`, `RenderPass`
 
 ## ⭐ Apoie o Projeto
-<img alt="GitHub Repo stars" src="https://img.shields.io/github/stars/db3n3r/MultipleWindow3DScene?style=social">
+
+[![Star History Chart](https://api.star-history.com/chart?repos=db3n3r/multiplewindow3dscene&type=date&legend=bottom-right)](https://www.star-history.com/?repos=db3n3r%2Fmultiplewindow3dscene&type=date&legend=bottom-right) <br>
 Se este experimento o inspirou, ajudou nos seus estudos de renderização WebGL ou de manipulação de APIs de janela do navegador, considere deixar uma **Estrela (Star)** neste repositório! Isso dá visibilidade ao projeto e incentiva a criação de novos experimentos em 3D.
 
 ## 📝 Licença
