@@ -35,7 +35,7 @@ Por utilizar [Módulos ES (ESM)](https://developer.mozilla.org/en-US/docs/Web/Ja
 
 1. Clone este repositório:
    ```bash
-   git clone [https://github.com/db3n3r/MultipleWindow3DScene.git](https://github.com/db3n3r/MultipleWindow3DScene.git)
+   git clone https://github.com/db3n3r/MultipleWindow3DScene.git
    ```
 2. Inicie um servidor web local na raiz do projeto. Escolha a sua opção preferida:
    - **VS Code:** Instale a extensão *Live Server* e clique em "Go Live".
