@@ -3,6 +3,8 @@
     <img src="https://readme-typing-svg.herokuapp.com/?color=5a457d&size=35&center=true&vCenter=true&width=1000&lines=MultiplasJanelas3D" alt="MultiplasJanelas3D">
   </a>
 </p>
+<img width="1608" height="832" alt="1111" src="https://github.com/user-attachments/assets/21337859-23a1-4353-a7df-6f95108ed523" />
+
 
 <p align="center">
     <img alt="Three.js" src="https://img.shields.io/badge/threejs-black?style=for-the-badge&logo=three.js&logoColor=white">
