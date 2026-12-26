@@ -3,10 +3,12 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Multi-Window 3D - Two Spherical Earths Siphoning Particles</title>
+    <title>Multi-Window 3D - Orbes Entrelaçados</title>
     <style>
-        body { margin: 0; overflow: hidden; background-color: #000000; }
+        body { margin: 0; overflow: hidden; background-color: #0d0c13; }
         canvas { display: block; }
+        #aviso { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px;
+                 color: #9fb8ab; font: 16px/1.5 system-ui, sans-serif; text-align: center; }
     </style>
     <script type="importmap">
         {
@@ -23,513 +25,749 @@
         import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
         import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 
-        // ── Textura suave (glow) para cada partícula ───────────────────────
-        function createDustTexture() {
-            const c = document.createElement('canvas');
-            c.width = c.height = 32;
-            const ctx = c.getContext('2d');
-            const g = ctx.createRadialGradient(16,16,0,16,16,16);
-            g.addColorStop(0,   'rgba(255,255,255,1)');
-            g.addColorStop(0.3, 'rgba(255,255,255,0.85)');
-            g.addColorStop(1,   'rgba(0,0,0,0)');
-            ctx.fillStyle = g;
-            ctx.fillRect(0,0,32,32);
-            return new THREE.CanvasTexture(c);
+        // Recriação do efeito de janelas entrelaçadas de Bjørn Staal
+        // (referência: youtube.com/watch?v=4LwHH3r2qNY). Abra este arquivo em duas
+        // janelas do navegador e arraste uma em volta da outra.
+
+        // ═══ AJUSTES ═══════════════════════════════════════════════════════
+        const PARTICULAS_LARG = 1024;      // partículas por orbe = LARG × ALT (textura na GPU)
+        const PARTICULAS_ALT  = 1024;      // a quantidade cai sozinha se a placa não acompanhar
+
+        // Uma cor por janela. As duas primeiras são as do vídeo; as outras só
+        // aparecem se você abrir uma 3ª/4ª janela. "raio" é relativo ao orbe verde;
+        // "seda" alta = filamentos nítidos, baixa = casca mais esfumaçada;
+        // e o núcleo que cada cor forma dentro da outra orbe: "fios" = quantidade de
+        // filamentos, "luz" = brilho, "recheio" = miolo difuso (alto encobre os fios).
+        const ORBES = [
+            { cor: [0.26, 1.00, 0.53], raio: 1.00, seda: 7.0, fios: 0.75, luz: 0.83, recheio: 0.12 },   // verde-esmeralda
+            { cor: [1.00, 0.05, 0.19], raio: 0.90, seda: 4.5, fios: 0.90, luz: 1.50, recheio: 0.12 },   // carmim
+            { cor: [0.20, 0.50, 1.00], raio: 0.95, seda: 7.0, fios: 0.75, luz: 0.83, recheio: 0.12 },   // azul
+            { cor: [1.00, 0.55, 0.14], raio: 0.90, seda: 5.2, fios: 0.90, luz: 1.35, recheio: 0.12 }    // âmbar
+        ];
+        const FUNDO      = [13/255, 12/255, 19/255];
+        const RAIO_TELA  = 0.121;   // raio do orbe em relação à largura do monitor
+        const RAIO_JANELA= 0.37;    // …mas nunca maior que isto × o menor lado da janela
+        const BRILHO     = 0.50;    // luz de cada orbe
+        const LUZ_CENTRO = 1.5;     // luz da orbe do centro: 1 = discreta, 1.5 = acesa, 2 = quase estourando
+        const GLOW       = 0.10;    // halo suave (bloom)
+        const NITIDEZ    = 2.5;     // reforço dos filamentos: 0 = nenhum, 1 = nítido, 2 = bem marcado
+        const VELOCIDADE = 3.5;     // ritmo dos filamentos da casca externa: 1 = o mesmo do centro
+        const TENTACULO  = 1.0;     // s para os filamentos alcançarem a outra orbe ao abrir a segunda janela
+        const FORMACAO   = 3.0;     // s para eles formarem o núcleo, depois que começam a chegar
+        const NUCLEO_INICIAL = 0.40;  // tamanho com que a orbe do centro surge, só com a borda (1 = tamanho final)
+
+        // ═══ SINCRONIZAÇÃO ENTRE JANELAS (localStorage) ════════════════════
+        const PREFIXO = 'orbe_';
+        const VALIDADE = 3000;      // ms sem sinal até considerar que a janela morreu
+        const eu = {
+            id: Date.now() + '_' + Math.random().toString(36).substring(2, 8),
+            birth: Date.now(),
+            epoca: Date.now(),      // relógio comum: mantém o desenho igual em todas as janelas
+            slot: -1                // qual entrada de ORBES esta janela usa
+        };
+        let fechando = false;
+
+        // Onde está o centro da ÁREA DE CONTEÚDO na tela. O evento do mouse dá o
+        // deslocamento exato (barra de abas, favoritos…); sem ele, estimamos.
+        const ajuste = { x: null, y: null };
+        window.addEventListener('mousemove', e => {
+            const x = e.screenX - e.clientX - window.screenX;
+            const y = e.screenY - e.clientY - window.screenY;
+            if (x < -40 || x > 600 || y < -40 || y > 600) return;
+            // tolerância de 2px: com escala de 125%/150% o arredondamento oscila
+            if (ajuste.x === null || Math.abs(x - ajuste.x) > 2) ajuste.x = x;
+            if (ajuste.y === null || Math.abs(y - ajuste.y) > 2) ajuste.y = y;
+        });
+        function centroNaTela() {
+            const borda = Math.max(0, (outerWidth - innerWidth) / 2);
+            const ox = ajuste.x ?? borda;
+            const oy = ajuste.y ?? Math.max(0, outerHeight - innerHeight - borda);
+            return { x: screenX + ox + innerWidth / 2, y: screenY + oy + innerHeight / 2 };
         }
-        const dustTexture = createDustTexture();
-
-        // Cores dos dois mundos (verde-esmeralda e laranja-fogo), como no vídeo
-        const COLORS = [0x35c27a, 0xff5a2c];
-
-        // ── SINCRONIZAÇÃO ENTRE JANELAS (localStorage) ─────────────────────
-        const myId    = Date.now() + "_" + Math.random().toString(36).substring(2,8);
-        const prefix  = "window_sync_";
-        const myBirth = Date.now();
-        let lastX = window.screenX, lastY = window.screenY, svx = 0, svy = 0;
-
-        function updateStatus() {
-            const dx = window.screenX - lastX, dy = window.screenY - lastY;
-            lastX = window.screenX; lastY = window.screenY;
-            svx = svx*0.85 + dx*0.15;
-            svy = svy*0.85 + dy*0.15;
-            localStorage.setItem(prefix + myId, JSON.stringify({
-                id: myId,
-                x: window.screenX + window.innerWidth/2,
-                y: window.screenY + window.innerHeight/2,
-                vx: svx, vy: svy, birth: myBirth, time: Date.now()
-            }));
+        function raioDesejado() {
+            const largura = Math.min(screen.width, screen.height * 16 / 9);
+            return Math.min(largura * RAIO_TELA, Math.min(innerWidth, innerHeight) * RAIO_JANELA);
         }
 
-        function getWins() {
-            const wins = [];
-            for (let i = 0; i < localStorage.length; i++) {
+        // Grava a cada quadro enquanto a janela se move; parada, só um sinal de vida.
+        let ultimaMsg = '', enviadaEm = 0;
+        function publicar() {
+            if (fechando) return;
+            // o Windows joga janelas minimizadas para -32000: sem lugar na tela, sem orbe
+            if (screenX < -30000 || screenY < -30000) { retirar(); return; }
+            const c = centroNaTela(), agora = Date.now();
+            const dados = { ...eu, x: c.x, y: c.y, r: raioDesejado() };
+            const msg = JSON.stringify(dados);
+            if (msg === ultimaMsg && agora - enviadaEm < 300) return;
+            ultimaMsg = msg; enviadaEm = agora;
+            localStorage.setItem(PREFIXO + eu.id, JSON.stringify({ ...dados, time: agora }));
+        }
+        function retirar() { ultimaMsg = ''; localStorage.removeItem(PREFIXO + eu.id); }
+
+        function lerJanelas() {
+            const lista = [], agora = Date.now();
+            for (let i = localStorage.length - 1; i >= 0; i--) {
                 const k = localStorage.key(i);
-                if (k && k.startsWith(prefix)) {
-                    try {
-                        const d = JSON.parse(localStorage.getItem(k));
-                        if (Date.now() - d.time < 2000) wins.push(d);
-                        else localStorage.removeItem(k);
-                    } catch(e) { localStorage.removeItem(k); }
-                }
+                if (!k || !k.startsWith(PREFIXO)) continue;
+                try {
+                    const d = JSON.parse(localStorage.getItem(k));
+                    if (agora - d.time < VALIDADE) lista.push(d);
+                    else localStorage.removeItem(k);
+                } catch (e) { localStorage.removeItem(k); }
             }
-            return wins.sort((a,b) => a.id.localeCompare(b.id));
+            return lista.sort((a, b) => a.birth - b.birth || a.id.localeCompare(b.id));
         }
 
-        window.addEventListener('beforeunload', () => localStorage.removeItem(prefix + myId));
+        // Escolhe a primeira cor livre e a mantém: fechar a janela verde não
+        // repinta a vermelha. Em empate, quem nasceu depois troca.
+        function negociar(janelas) {
+            const outras = janelas.filter(w => w.id !== eu.id);
+            for (const w of outras) eu.epoca = Math.min(eu.epoca, w.epoca);
+            const antes = w => w.birth < eu.birth || (w.birth === eu.birth && w.id < eu.id);
+            if (eu.slot < 0 || outras.some(w => w.slot === eu.slot && antes(w))) {
+                const usados = new Set(outras.map(w => w.slot));
+                eu.slot = 0;
+                while (usados.has(eu.slot)) eu.slot++;
+            }
+        }
 
-        // ── CENA / CÂMERA / RENDERER ───────────────────────────────────────
-        const scene    = new THREE.Scene();
-        const camera   = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 1, 10000);
-        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        negociar(lerJanelas());
+        publicar();
+
+        // Quando uma janela fica totalmente coberta por outra, o navegador pausa o
+        // requestAnimationFrame dela. O worker continua "batendo o coração", então
+        // empilhar as janelas (como no vídeo) não desfaz a conexão.
+        const bater = () => setInterval(publicar, 400);
+        try {
+            const w = new Worker(URL.createObjectURL(
+                new Blob(['setInterval(() => postMessage(0), 400)'], { type: 'text/javascript' })));
+            w.onmessage = publicar;
+            w.onerror = bater;
+        } catch (e) { bater(); }
+
+        const sair = () => { fechando = true; retirar(); };
+        window.addEventListener('beforeunload', sair);
+        window.addEventListener('pagehide', sair);
+        window.addEventListener('pageshow', () => { fechando = false; });
+
+        // ═══ RENDERER / CÂMERA ═════════════════════════════════════════════
+        // Câmera ortográfica em pixels de tela: cada janela é um recorte do mesmo
+        // mundo, então a emenda entre elas casa exatamente.
+        const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+        const gl = renderer.getContext();
+        if (!renderer.capabilities.isWebGL2 || !gl.getExtension('EXT_color_buffer_float')) {
+            const p = document.createElement('div');
+            p.id = 'aviso';
+            p.textContent = 'Este efeito precisa de WebGL 2 com texturas float. ' +
+                            'Ative a aceleração de hardware do navegador ou atualize o driver de vídeo.';
+            document.body.appendChild(p);
+            throw new Error('WebGL2 + EXT_color_buffer_float indisponível');
+        }
+        const dpr = () => Math.min(devicePixelRatio || 1, 2);
+        renderer.setPixelRatio(dpr());
         renderer.setSize(innerWidth, innerHeight);
-        renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-        renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = 1.05;
+        renderer.setClearColor(0x000000, 1);
         document.body.appendChild(renderer.domElement);
 
-        const composer  = new EffectComposer(renderer);
+        const scene  = new THREE.Scene();
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -5000, 5000);
+        function ajustarCamera() {
+            camera.left = -innerWidth / 2;  camera.right  =  innerWidth / 2;
+            camera.top  =  innerHeight / 2; camera.bottom = -innerHeight / 2;
+            camera.updateProjectionMatrix();
+        }
+        ajustarCamera();
+
+        // Volta completa de uma partícula conectada: casca → ponte → núcleo → casca.
+        const CICLO = 24;       // segundos por volta
+        const SAI   = 0.54;     // fração da volta em que ela deixa a casca
+        const CHEGA = 0.79;     // fração em que chega ao núcleo, onde fica até o fim
+
+        // ═══ SHADERS ═══════════════════════════════════════════════════════
+        const GLSL_RUIDO = /* glsl */`
+            uvec3 pcg(uvec3 v) {
+                v = v * 1664525u + 1013904223u;
+                v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+                v ^= v >> 16u;
+                v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+                return v;
+            }
+            vec3 grad(uint h) { return vec3(uvec3(h, h >> 10, h >> 20) & 1023u) / 511.5 - 1.0; }
+
+            // Três canais independentes de ruído de gradiente numa só chamada (~ -0.6..0.6)
+            vec3 ruido(vec3 p) {
+                vec3 i = floor(p), f = p - i;
+                vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+                vec3 soma = vec3(0.0);
+                for (int c = 0; c < 8; c++) {
+                    ivec3 o = ivec3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
+                    uvec3 h = pcg(uvec3(ivec3(i) + o + 4096));
+                    vec3 r = f - vec3(o), w = mix(1.0 - u, u, vec3(o));
+                    soma += w.x * w.y * w.z * vec3(dot(grad(h.x), r), dot(grad(h.y), r), dot(grad(h.z), r));
+                }
+                return soma;
+            }`;
+
+        // ── FÍSICA (roda na GPU, uma vez por partícula por quadro) ─────────
+        // 1) decide ONDE a partícula deveria estar (casca → ponte → núcleo);
+        // 2) puxa a partícula até lá com uma mola amortecida.
+        // A forma vem do passo 1; o atraso ao arrastar a janela, o tremor e a
+        // névoa quando a ponte se rompe nascem sozinhos do passo 2.
+        const SIM_FRAG = /* glsl */`
+            precision highp float; precision highp int; precision highp sampler2D;
+            layout(location = 0) out vec4 saidaPos;   // xyz posição  · w etapa (0 casca … 1 núcleo)
+            layout(location = 1) out vec4 saidaVel;   // xyz velocidade · w opacidade
+            uniform sampler2D tPos, tVel, tSemente;
+            uniform float uDt, uTempo, uLinhasNovas, uReinicia;
+            uniform vec3  uA, uEixo, uPadrao;         // centro do orbe, direção do parceiro, "DNA" do desenho
+            uniform float uDist, uRa, uRb;            // distância até o parceiro e raios das cascas
+            uniform float uLigado, uCalma;            // conexão ativa, casca calma (0..1)
+            uniform float uFase, uAvanco;             // relógio do ciclo e quanto dele já se passou desde a conexão
+            uniform float uNucleo, uCobre, uMolde;    // núcleo em formação: tamanho, quanto já se fechou, e o molde (0 = só a borda … 1 = esfera)
+            uniform float uSeda, uRecheio, uFios, uRitmo;    // uRitmo: velocidade da casca em relação ao núcleo
+            ${GLSL_RUIDO}
+
+            const float SAI    = ${SAI.toFixed(4)};
+            const float CHEGA  = ${CHEGA.toFixed(4)};
+            const float NUCLEO = 0.53;   // raio do núcleo completo em relação à casca que o hospeda
+
+            // Raio da "membrana" ao longo do caminho: casca → cintura fina → núcleo.
+            // Os números foram ajustados às medidas da ponte no vídeo.
+            float membrana(float s) {
+                float L  = uDist / uRa;
+                float w  = 0.14 * exp(-0.32 * L);                  // cintura afina com a distância
+                float k  = max(6.0, 1.6 * L);
+                float f  = (exp(-k * s) - exp(-k)) / (1.0 - exp(-k)); // boca do funil, na casca
+                float y  = (1.0 - s) * max(L, 3.2) / 1.15;
+                float g  = exp(-y * y);                            // cone que emenda no núcleo
+                return uRa * (w + (1.0 - w) * f + (NUCLEO * uNucleo * uRb / uRa - w) * g);
+            }
+
+            void main() {
+                ivec2 ij = ivec2(gl_FragCoord.xy);
+                vec4 P = texelFetch(tPos, ij, 0), V = texelFetch(tVel, ij, 0), S = texelFetch(tSemente, ij, 0);
+                uvec3 hu = pcg(uvec3(ij, 17));
+                vec3 h = vec3(hu) / 4294967295.0, h2 = vec3(pcg(hu)) / 4294967295.0;
+
+                // ── etapa do ciclo ─────────────────────────────────────────
+                // "andou" = quanto do ciclo se passou desde que ela deixou a casca. No começo
+                // da conexão ninguém pode ter andado mais do que a própria conexão: o tentáculo
+                // avança, chega ao outro lado, e só então o núcleo vai se enchendo.
+                float andou = fract(S.w + uFase) - SAI;
+                float quer = 0.0, ponta = 1.0;
+                // Molde: umas poucas partículas vão na frente e desenham só a borda de um
+                // núcleo pequeno. Os filamentos chegam depois, para crescê-lo e preenchê-lo.
+                bool molde = h2.z < 0.10;
+                if (uAvanco > 0.0 && molde && andou > CHEGA - SAI) quer = 1.0;
+                if (uLigado > 0.5 && andou > 0.0 && andou < uAvanco) {
+                    float v = min(andou / (CHEGA - SAI), 1.0);
+                    quer  = mix(v, v * v * (3.0 - 2.0 * v), 0.55);
+                    ponta = smoothstep(0.0, 0.05 * (1.0 - smoothstep(0.20, 0.30, uAvanco)) + 1e-4, uAvanco - andou);
+                }
+
+                bool  salta = uReinicia > 0.5 || gl_FragCoord.y > uLinhasNovas;
+                float op = salta ? 0.0 : V.w, opAlvo = 1.0;
+                if (uReinicia > 0.5) op = 1.0;
+                // Trocar casca ↔ núcleo sem passar pela ponte: some aqui, reaparece lá.
+                // (Com a conexão rompida NÃO salta: volta voando e vira névoa.)
+                if (!salta && uLigado > 0.5 && abs(quer - P.w) > 0.25) {
+                    opAlvo = 0.0;
+                    if (op < 0.04) salta = true; else quer = P.w;
+                }
+                float s = quer;
+                // conexão rompida: w deixa de ser etapa e vira "memória" de quem veio da ponte
+                float volta = uLigado > 0.5 ? 0.0 : smoothstep(0.02, 0.35, P.w);
+                float etapa = uLigado > 0.5 ? s : (salta ? 0.0 : P.w * exp(-uDt * 1.1));
+                float sj = clamp(s + (h2.z - 0.5) * 0.10 * smoothstep(0.0, 0.15, s) * smoothstep(1.0, 0.85, s), 0.0, 1.0);  // borra a boca do funil
+
+                // ── a seda: dobra a esfera sobre si mesma ──────────────────
+                // Onde a superfície dobra, as partículas se acumulam numa linha
+                // brilhante (cáustica) — são esses os filamentos do vídeo.
+                // Casca e núcleo têm desenho e relógio próprios (a casca corre mais). Cada
+                // partícula troca de um para o outro num ponto só seu da ponte, então a
+                // passagem é gradual e o cálculo continua sendo um só.
+                bool  noNucleo = s > mix(0.3, 0.7, h2.x);
+                vec3  dna = noNucleo ? uPadrao + vec3(1.7, -0.9, 1.2) : uPadrao;
+                float t   = noNucleo ? uTempo : uTempo * uRitmo;
+                // Uma parte quase não se dobra: é ela que fecha o contorno fino.
+                float seda  = mix(uSeda, max(uSeda, 7.0), smoothstep(0.5, 1.0, s));   // núcleo sempre nítido, mesmo com a casca esfumaçada
+                float dobra = (h2.y < 1.05 / seda ? 0.22 : 1.0) * mix(1.0, 0.66, uCalma) * mix(1.0, uFios, s);
+                vec3 q = normalize(S.xyz + 1.25 * dobra * ruido(S.xyz * 1.05 + dna + vec3(0.0, t * 0.085, 0.0)));
+                q = normalize(q + 0.40 * dobra * ruido(q * 2.3 + dna.yzx - vec3(t * 0.11, 0.0, 0.0)));
+                vec3 lento = ruido(q * 0.95 + dna.zxy + 5.0 + vec3(0.0, 0.0, t * 0.07));
+                vec3 veu   = ruido(q * 1.75 + dna + 11.0 + vec3(t * 0.10, 0.0, 0.0));
+                float solta = pow(h.x, seda) * (molde ? 0.5 : 1.0);   // maioria ~0 (seda); poucas ~1 (fumaça)
+
+                // ── posição-alvo ───────────────────────────────────────────
+                float raio  = membrana(sj);
+                float dRaio = (membrana(min(sj + 0.01, 1.0)) - membrana(max(sj - 0.01, 0.0)))
+                            / (min(sj + 0.01, 1.0) - max(sj - 0.01, 0.0));
+                float incl  = dRaio / max(uDist, 1.0);
+                float ca    = clamp(-incl, -0.62, 0.62);
+                float ao    = dot(q, uEixo);
+                vec3  perp  = q - uEixo * ao;  perp /= max(length(perp), 1e-3);
+                // Enquanto o núcleo se forma, a ponte corre em fios torcidos; quando ele fica
+                // pronto, os fios se soltam na superfície lisa de sempre.
+                if (s > 0.0 && uCobre < 1.0) {
+                    vec3  lado = vec3(-uEixo.y, uEixo.x, 0.0);
+                    float volta1 = atan(perp.z, dot(perp, lado));
+                    float junta = 0.92 * smoothstep(0.0, 0.5, 1.0 - uCobre) * smoothstep(0.02, 0.25, s);
+                    volta1 += junta / 5.0 * sin(5.0 * volta1 + 9.0 * s - 2.2 * uTempo + 7.0 * lento.y);
+                    perp = lado * cos(volta1) + vec3(0.0, 0.0, sin(volta1));
+                }
+                vec3  anel  = ca * uEixo + sqrt(1.0 - ca * ca) * perp;
+                float anelar  = step(h2.x, smoothstep(1.4, 2.6, uDist / uRa));   // perto demais não há tubo, só esferas aninhadas
+                float naPonte = anelar * smoothstep(1.0, 0.6, abs(incl)) * (1.0 - smoothstep(0.84, 1.0, s)) * smoothstep(0.0, 0.02, s);
+                // Núcleo em formação. O molde é um laço de seda visto de frente (só a borda),
+                // que se abre em esfera. Sobre ele, a superfície se estende a partir de onde os
+                // filamentos entram e vai dando a volta, em fiapos desiguais, até fechar.
+                if (s > 0.5 && molde) q = normalize(mix(S.xyz, q, mix(0.65, 1.0, uMolde)) * vec3(1.0, 1.0, uMolde));
+                else if (s > 0.5 && uCobre < 1.0) {
+                    float fiapo = 1.3 * veu.y + 0.9 * lento.y + 0.5 * (h.y - 0.5);
+                    float ang = acos(clamp(-ao, -1.0, 1.0)) * clamp(uCobre + fiapo * (1.0 - uCobre), 0.05, 1.0);
+                    q = perp * sin(ang) - uEixo * cos(ang);
+                }
+                vec3  dir   = normalize(mix(q, anel, naPonte));
+
+                float dentro = mix(1.0, pow(h.z, 0.4), step(h.y, uRecheio) * smoothstep(0.8, 1.0, s) * (molde ? uMolde : 1.0));
+                float crista = max(0.0, lento.z - 0.09) * mix(1.15, 0.45, uCalma) * (1.0 - naPonte);
+                vec3  alvo = uA + uEixo * (uDist * sj)
+                           + raio * dentro * dir * (1.0 + crista * h.z * sqrt(h.z))
+                           + raio * (veu * solta * 0.55 + (h2 - 0.5) * (0.006 + 0.07 * solta));
+                if (molde && s > 0.5) alvo += raio * 0.75 * (1.0 - uMolde) * lento;   // o laço ondula, não é um círculo perfeito
+
+                // quem está do lado de lá não atravessa a esfera à vista: dissolve
+                float cruza = smoothstep(0.0, 0.05, s) * (1.0 - smoothstep(0.22, 0.40, s)) * smoothstep(0.35, -0.25, ao);
+                opAlvo *= 1.0 - cruza;
+                // orbes sobrepostos: quase não há caminho a percorrer, então a ponte se apaga
+                opAlvo *= mix(1.0, mix(0.10, 1.0, smoothstep(0.3, 2.4, uDist / uRa)), smoothstep(0.02, 0.15, s) * smoothstep(1.0, 0.9, s));
+                opAlvo *= ponta;                          // a ponta do tentáculo esmaece enquanto ele cresce
+                // Feixes mais densos presos às próprias partículas: ao andar pela ponte, deixam
+                // ver os filamentos correndo para dentro do núcleo.
+                float feixe = sin(69.115 * S.w + 11.0 * lento.y) * sin(43.982 * S.w + 9.0 * veu.y);   // 11 e 7 voltas inteiras: emenda no fim do ciclo
+                opAlvo *= 1.0 + 0.75 * feixe * smoothstep(0.03, 0.20, s) * smoothstep(1.0, 0.85, s);
+
+                // ── mola amortecida ────────────────────────────────────────
+                vec3 pos = P.xyz, vel = V.xyz;
+                if (salta) { pos = alvo; vel = vec3(0.0); }
+                else {
+                    // rigidez varia suavemente pela superfície: umas regiões seguem a
+                    // janela, outras ficam para trás → a casca estica em "bicos"
+                    // (conectada, a ponte segura a forma)
+                    vec3  falta = alvo - pos;
+                    float longe = min(length(falta) / uRa, 1.4);
+                    float k = mix(44.0, 90.0, uLigado) * exp(lento.x * mix(2.6, 1.5, uLigado)) * mix(1.0, 0.8, solta);
+                    // ponte rompida: cada partícula volta no seu ritmo e passa do ponto → névoa
+                    k = mix(k, 14.0 + 30.0 * h2.x, volta);
+                    k = clamp(k, 10.0, 180.0);
+                    float c = 0.86 * sqrt(k);             // < 2·√k ⇒ passa do ponto e volta
+                    vec3 ac = k * falta - c * vel;
+                    if (longe > 0.04) ac += uRa * mix(10.0, 42.0, volta) * longe * ruido(pos / uRa * 1.6 + dna + uTempo * 0.5);
+                    vel += ac * uDt;
+                    pos += vel * uDt;
+                }
+                op += (opAlvo - op) * (1.0 - exp(-uDt * 7.0));
+
+                saidaPos = vec4(pos, etapa);
+                saidaVel = vec4(vel, op);
+            }`;
+
+        const SIM_VERT = /* glsl */`
+            in vec3 position;
+            void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+
+        // ── DESENHO DAS PARTÍCULAS ─────────────────────────────────────────
+        const PONTO_VERT = /* glsl */`
+            precision highp float; precision highp int; precision highp sampler2D;
+            uniform sampler2D tPos, tVel;
+            uniform mat4 projectionMatrix, viewMatrix;
+            uniform vec3 uA, uPadrao;
+            uniform float uRa, uGanho, uTempo, uDpr, uSeda, uFaiscas, uRitmo, uLuzCentro;
+            uniform int uLarg;
+            flat out float vLuz;
+            ${GLSL_RUIDO}
+            void main() {
+                ivec2 ij = ivec2(gl_VertexID % uLarg, gl_VertexID / uLarg);
+                vec4 P = texelFetch(tPos, ij, 0), V = texelFetch(tVel, ij, 0);
+                vec3 rel = (P.xyz - uA) / uRa;
+
+                // claro de um lado, quase vazio do outro — e isso vai girando devagar
+                // (o núcleo não tem lado apagado: fica sempre iluminado)
+                float t = P.w < 0.5 ? uTempo * uRitmo : uTempo;
+                float mancha = ruido(rel * 0.85 + uPadrao.yzx + 2.0 + vec3(0.0, t * 0.06, 0.0)).x;
+                float nucleo = smoothstep(0.80, 1.0, P.w);
+                float ponte = smoothstep(0.05, 0.25, P.w) * smoothstep(1.0, 0.90, P.w);
+                float luz = V.w * uGanho * mix(mix(mix(0.32, 0.90, nucleo), 1.70, smoothstep(-0.26, 0.30, mancha)), 1.25, ponte);
+                luz *= mix(1.0, uLuzCentro, nucleo);
+                luz *= 1.0 + 0.22 * clamp(rel.z, -1.0, 1.0);
+
+                // fumaça = pontos maiores e mais fracos (mesma luz total, sem granulado)
+                float solta = pow(float(pcg(uvec3(ij, 17)).x) / 4294967295.0, mix(uSeda, max(uSeda, 7.0), nucleo));
+                float tam = (2.0 + 4.5 * sqrt(solta)) * mix(1.0, uDpr, 0.5) * mix(1.0, 1.3, nucleo);
+                luz *= 4.0 / (tam * tam);
+
+                // faíscas: pouquíssimas partículas brilham sozinhas e piscam
+                vec3 h = vec3(pcg(uvec3(ij, 91))) / 4294967295.0;
+                if (h.x < uFaiscas) {
+                    float pisca = pow(0.5 + 0.5 * sin(uTempo * (0.6 + 2.2 * h.y) + 40.0 * h.z), 5.0);
+                    luz += V.w * uDpr * uDpr * 0.85 * pisca;
+                    tam = 2.6 * uDpr;
+                }
+                vLuz = luz;
+                gl_PointSize = tam;
+                gl_Position = luz < 1e-6 ? vec4(2.0, 2.0, 2.0, 1.0)
+                                         : projectionMatrix * viewMatrix * vec4(P.xyz, 1.0);
+            }`;
+
+        const PONTO_FRAG = /* glsl */`
+            precision highp float;
+            uniform vec3 uCor;
+            flat in float vLuz;
+            out vec4 cor;
+            void main() {
+                // distribui a luz pelos pixels vizinhos: movimento liso, sem "pular" pixel
+                vec2 d = 1.0 - abs(gl_PointCoord * 2.0 - 1.0);
+                cor = vec4(uCor * (vLuz * d.x * d.y), 1.0);
+            }`;
+
+        // ── ACABAMENTO ─────────────────────────────────────────────────────
+        // A curva exponencial por canal é o que faz o filamento denso clarear
+        // para um verde quase branco, enquanto a fumaça fica verde-escura.
+        const Acabamento = {
+            uniforms: {
+                tDiffuse: { value: null },
+                uFundo: { value: new THREE.Vector3(...FUNDO) },
+                uNitidez: { value: NITIDEZ },
+                uGrao: { value: 0.03 }                  // luz de uma única partícula (atualizada a cada quadro)
+            },
+            vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+            fragmentShader: /* glsl */`
+                uniform sampler2D tDiffuse; uniform vec3 uFundo; uniform float uNitidez, uGrao; varying vec2 vUv;
+                float maior(vec3 v) { return max(v.r, max(v.g, v.b)); }
+                void main() {
+                    // Poucas partículas por pixel = granulado; borrar tudo = imagem embaçada.
+                    // Então cada pixel decide: se o contraste com a vizinhança passa do ruído
+                    // esperado para esta quantidade de partículas, é traço de verdade (fica
+                    // nítido e reforçado); se não passa, é só grão numa folha lisa (alisa).
+                    vec2 px = 1.0 / vec2(textureSize(tDiffuse, 0));
+                    vec3 nitido = texture2D(tDiffuse, vUv).rgb, perto = vec3(0.0), media = vec3(0.0);
+                    float peso = 0.0;
+                    for (int i = 0; i < 4; i++)              // média de 3×3 (pesos 1-2-1)
+                        perto += 0.25 * texture2D(tDiffuse, vUv + (vec2(i % 2, i / 2) - 0.5) * px).rgb;
+                    for (int i = 0; i < 16; i++) {           // média de 7×7 (cada leitura cai entre 4 pixels)
+                        vec2 o = vec2(i % 4, i / 4) - 1.5;
+                        o = sign(o) * mix(vec2(0.5), vec2(2.5), step(1.0, abs(o)));
+                        float w = exp(-dot(o, o) / 6.0);
+                        media += w * texture2D(tDiffuse, vUv + o * px).rgb;
+                        peso += w;
+                    }
+                    media /= peso;
+                    float ruido  = sqrt(maior(media) * uGrao / 7.0) + 0.003;
+                    float sinal  = abs(maior(perto) - maior(media)) / ruido;
+                    float faisca = smoothstep(3.5, 7.0, maior(nitido) / (maior(media) + 0.02));
+                    vec3 folha = mix(media, perto, smoothstep(0.06, 0.30, maior(media)));
+                    vec3 fino  = mix(perto, nitido, 0.35);                              // linha contínua, sem pontilhado
+                    vec3 traco = fino + uNitidez * max(fino - media, 0.0);              // só clareia: escurecer criaria halo
+                    vec3 luz = mix(folha, traco, smoothstep(0.45, 1.6, sinal));
+                    luz = max(luz, faisca * nitido);
+
+                    vec3 c = 1.0 - exp(-luz);
+                    float m = maior(c);
+                    c = mix(c, vec3(m), 0.30 * m * m);               // o mais denso puxa para o branco
+                    c = uFundo + (1.0 - uFundo) * c;
+                    vec3 p = fract(gl_FragCoord.xyx * vec3(0.1031, 0.1030, 0.0973));
+                    p += dot(p, p.yzx + 33.33);
+                    gl_FragColor = vec4(c + (fract((p.x + p.y) * p.z) - 0.5) / 255.0, 1.0);   // evita degraus nas sombras
+                }`
+        };
+
+        const composer = new EffectComposer(renderer);
         composer.addPass(new RenderPass(scene, camera));
-        const bloomPass = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 1.3, 0.55, 0.72);
-        composer.addPass(bloomPass);
+        composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), GLOW, 0.55, 0.0));
+        const acabamento = new ShaderPass(Acabamento);
+        composer.addPass(acabamento);
 
-        const RADIUS = 130;            // raio dos mundos
-        const CORE_RADIUS = 68;        // raio do núcleo (matéria recebida do outro mundo)
-        const orbs = {};               // id -> grupo
-
-        // ── GERA OS CONTINENTES COMO PARTÍCULAS (a partir da textura) ───────
-        // Vetores unitários (direções na esfera) onde existe terra firme.
-        let continentDirs = null;
-
-        function buildContinentDirs(img) {
-            const cw = 1024, ch = 512;
-            const cv = document.createElement('canvas');
-            cv.width = cw; cv.height = ch;
-            const cx = cv.getContext('2d');
-            cx.drawImage(img, 0, 0, cw, ch);
-            let data;
-            try { data = cx.getImageData(0, 0, cw, ch).data; }
-            catch(e) { return buildFallbackDirs(); } // CORS bloqueou a leitura
-
-            const dirs = [];
-            const target = 11000;
-            let attempts = 0;
-            while (dirs.length/3 < target && attempts < target*60) {
-                attempts++;
-                const u = Math.random();
-                const y = 2*Math.random() - 1;     // cos(phi) -> distribuição uniforme
-                const phi = Math.acos(y);
-                const theta = 2*Math.PI*u;
-                const px = Math.min(cw-1, Math.floor(u*cw));
-                const py = Math.min(ch-1, Math.floor((phi/Math.PI)*ch));
-                const r = data[(py*cw + px)*4] / 255;
-                // earth_specular: oceano = claro (especular), continente = escuro
-                if (r < 0.35) {
-                    const s = Math.sin(phi);
-                    dirs.push(s*Math.cos(theta), y, s*Math.sin(theta));
-                }
+        // ═══ PARTÍCULAS ════════════════════════════════════════════════════
+        // Sementes: direção na esfera (xyz) + fase no ciclo (w), as mesmas em
+        // todas as janelas, para o desenho coincidir de um lado e do outro.
+        function criarSementes() {
+            const n = PARTICULAS_LARG * PARTICULAS_ALT, a = new Float32Array(n * 4);
+            let st = 0x9e3779b9;
+            const rnd = () => {
+                st = (st + 0x6d2b79f5) | 0;
+                let t = Math.imul(st ^ (st >>> 15), 1 | st);
+                t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+                return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+            };
+            for (let i = 0; i < n; i++) {
+                const y = 2 * rnd() - 1, th = 2 * Math.PI * rnd(), s = Math.sqrt(1 - y * y);
+                a[i*4] = s * Math.cos(th); a[i*4+1] = y; a[i*4+2] = s * Math.sin(th); a[i*4+3] = rnd();
             }
-            return new Float32Array(dirs);
+            const t = new THREE.DataTexture(a, PARTICULAS_LARG, PARTICULAS_ALT, THREE.RGBAFormat, THREE.FloatType);
+            t.needsUpdate = true;
+            return t;
         }
+        const tSemente = criarSementes();
 
-        // Caso a textura não carregue/leia: esfera de partículas uniforme.
-        function buildFallbackDirs() {
-            const n = 9000, dirs = new Float32Array(n*3);
-            for (let i=0;i<n;i++){
-                const y = 2*Math.random()-1, phi=Math.acos(y), th=2*Math.PI*Math.random();
-                const s = Math.sin(phi);
-                dirs[i*3]=s*Math.cos(th); dirs[i*3+1]=y; dirs[i*3+2]=s*Math.sin(th);
-            }
-            return dirs;
-        }
+        const simScene  = new THREE.Scene();
+        const simCamera = new THREE.Camera();
+        const simQuad   = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+        simQuad.frustumCulled = false;
+        simScene.add(simQuad);
 
-        const textureLoader = new THREE.TextureLoader();
-        textureLoader.crossOrigin = 'Anonymous';
-        textureLoader.load(
-            'https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/earth_specular_2048.jpg',
-            tex => { continentDirs = buildContinentDirs(tex.image); },
-            undefined,
-            () => { continentDirs = buildFallbackDirs(); }
-        );
-
-        // ── CONSTRÓI UM MUNDO (continentes em partículas + atmosfera) ──────
-        function makeEarthPoints(colorHex, radius) {
-            const n = continentDirs.length/3;
-            const pos = new Float32Array(n*3);
-            for (let i=0;i<n;i++){
-                const jit = radius * (0.985 + Math.random()*0.03);
-                pos[i*3]   = continentDirs[i*3]   * jit;
-                pos[i*3+1] = continentDirs[i*3+1] * jit;
-                pos[i*3+2] = continentDirs[i*3+2] * jit;
-            }
-            const g = new THREE.BufferGeometry();
-            g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-            const m = new THREE.PointsMaterial({
-                size: 2.4, map: dustTexture, color: new THREE.Color(colorHex),
-                blending: THREE.AdditiveBlending, depthWrite: false,
-                transparent: true, opacity: 1.0
-            });
-            const points = new THREE.Points(g, m);
-            // ── Estado da deformação elástica ──────────────────────────────
-            // base = posição em repouso; norm = direção unitária na esfera (para
-            // saber onde a partícula está em relação ao eixo do movimento);
-            // off = deslocamento atual; weights = soltura orgânica por partícula.
-            const base = pos.slice();
-            const norm = new Float32Array(n*3);
-            const weights = new Float32Array(n);
-            for (let i=0;i<n;i++){
-                const k=i*3;
-                const len = Math.hypot(base[k], base[k+1], base[k+2]) || 1;
-                norm[k]=base[k]/len; norm[k+1]=base[k+1]/len; norm[k+2]=base[k+2]/len;
-                weights[i] = 0.7 + Math.random()*0.6; // 0.7..1.3
-            }
-            points.userData.base    = base;
-            points.userData.norm    = norm;
-            points.userData.off     = new Float32Array(n*3);
-            points.userData.weights = weights;
-            points.userData.radius  = radius;
-            return points;
-        }
-
-        // ── DEFORMAÇÃO ELÁSTICA DA ESFERA ──────────────────────────────────
-        // Recebe W = vetor de "balanço" (direção do movimento × energia). A
-        // deformação é ASSIMÉTRICA, como a inércia de um corpo mole: SÓ o
-        // hemisfério OPOSTO ao movimento reage — a matéria é "jogada para trás".
-        //   • back = quanto a partícula olha para o lado oposto ao movimento;
-        //   • a traseira incha/estica para trás → bojo de inércia;
-        //   • a frente e o equador quase não se mexem.
-        // Como W é uma MOLA que passa do ponto ao parar, a forma treme (gelatina).
-        const STRETCH = 3.4;   // intensidade da expansão traseira (lado oposto ao mov.)
-        const BULGE   = 0.2;  // 0 = só estica p/ trás (cauda) · 1 = só incha radialmente
-        const BACKPOW = 10.5;   // ↑ concentra mais no polo traseiro (cauda mais "fina")
-        const LEAN    = 0.85;  // arrasto uniforme leve de toda a casca
-        const FOLLOW  = 0.09;  // suavização da superfície (quanto < , mais "mole")
-        function updateShellElastic(mesh, W, scale) {
-            const arr  = mesh.geometry.attributes.position.array;
-            const base = mesh.userData.base;
-            const norm = mesh.userData.norm;
-            const off  = mesh.userData.off;
-            const wgt  = mesh.userData.weights;
-            const n    = wgt.length;
-            // W chega no espaço do GRUPO. Converte para o espaço LOCAL deste mesh
-            // (a casca tem rotação identidade; o núcleo gira sozinho). Assim a casca
-            // e o núcleo deformam exatamente na MESMA direção do balanço.
-            _mq.copy(mesh.quaternion).invert();
-            _wl.copy(W).applyQuaternion(_mq);
-            const wlen = _wl.length();
-            const st = STRETCH*scale, ln = LEAN*scale;
-            // eixo unitário do movimento (se quase parado, alvo ~0 → relaxa à esfera)
-            const ux = wlen>1e-4 ? _wl.x/wlen : 0;
-            const uy = wlen>1e-4 ? _wl.y/wlen : 0;
-            const uz = wlen>1e-4 ? _wl.z/wlen : 0;
-            for (let i=0;i<n;i++){
-                const k=i*3, wi=wgt[i];
-                // projeção no eixo do movimento: +1 = frente (sentido do movimento),
-                // -1 = traseira (lado OPOSTO ao movimento).
-                const along = norm[k]*ux + norm[k+1]*uy + norm[k+2]*uz;
-                // SÓ o hemisfério oposto reage (along<0). 0 na frente/equador..1 atrás.
-                const back = along < 0 ? Math.pow(-along, BACKPOW) : 0;
-                const amt  = back * wlen * st * wi;
-                // direção do bojo: mistura entre "para trás" (-u) e "inchar p/ fora"
-                // (radial +norm) → expansão concentrada ATRÁS do movimento.
-                const dirx = -ux*(1-BULGE) + norm[k]  *BULGE;
-                const diry = -uy*(1-BULGE) + norm[k+1]*BULGE;
-                const dirz = -uz*(1-BULGE) + norm[k+2]*BULGE;
-                // alvo = bojo traseiro + leve arrasto uniforme (toda a casca recua um pouco)
-                const tx = dirx*amt - ux*wlen*ln*wi;
-                const ty = diry*amt - uy*wlen*ln*wi;
-                const tz = dirz*amt - uz*wlen*ln*wi;
-                // superfície segue o alvo com leve atraso → tremor de gelatina
-                off[k]   += (tx - off[k]  )*FOLLOW;
-                off[k+1] += (ty - off[k+1])*FOLLOW;
-                off[k+2] += (tz - off[k+2])*FOLLOW;
-                arr[k]   = base[k]   + off[k];
-                arr[k+1] = base[k+1] + off[k+1];
-                arr[k+2] = base[k+2] + off[k+2];
-            }
-            mesh.geometry.attributes.position.needsUpdate = true;
-        }
-
-        function createAtmosphere(rMin, rMax, count, colorHex) {
-            const geometry  = new THREE.BufferGeometry();
-            const positions = new Float32Array(count*3);
-            const pData = [];
-            for (let i=0;i<count;i++){
-                pData.push({
-                    r: rMin + (rMax-rMin)*Math.cbrt(Math.random()),
-                    theta: Math.random()*2*Math.PI,
-                    phi:   Math.acos(Math.random()*2-1),
-                    speed: Math.random()*0.6 + 0.15,
-                    wobble: Math.random()*Math.PI*2
-                });
-            }
-            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-            const m = new THREE.PointsMaterial({
-                size: 3.0, map: dustTexture, color: new THREE.Color(colorHex),
-                blending: THREE.AdditiveBlending, depthWrite: false,
-                transparent: true, opacity: 0.55
-            });
-            const mesh = new THREE.Points(geometry, m);
-            mesh.userData.pData = pData;
-            mesh.userData.rMax = rMax;
-            return mesh;
-        }
-
-        // drag = deslocamento físico (espaço local), opcional. Partículas mais
-        // externas (soltas) reagem mais ao balanço da janela do que as internas.
-        function updateAtmosphere(mesh, drag) {
-            const positions = mesh.geometry.attributes.position.array;
-            const pData = mesh.userData.pData;
-            const rMax = mesh.userData.rMax || 1;
-            const dx = drag ? drag.x : 0, dy = drag ? drag.y : 0, dz = drag ? drag.z : 0;
-            for (let i=0;i<pData.length;i++){
-                const p = pData[i];
-                p.theta  += p.speed * 0.003;
-                p.wobble += 0.03;
-                const r = p.r + Math.sin(p.wobble)*4;
-                const s = Math.sin(p.phi);
-                const loose = p.r / rMax;   // 0 (interno) .. 1 (externo)
-                positions[i*3]   = r*s*Math.cos(p.theta) + dx*loose;
-                positions[i*3+1] = r*Math.cos(p.phi)     + dy*loose;
-                positions[i*3+2] = r*s*Math.sin(p.theta) + dz*loose;
-            }
-            mesh.geometry.attributes.position.needsUpdate = true;
-        }
-
-        function createOrb(colorHex, coreColorHex) {
-            const g = new THREE.Group();
-            g.add(makeEarthPoints(colorHex, RADIUS));         // [0] continentes (casca)
-            g.add(createAtmosphere(74, 150, 1600, colorHex)); // [1] atmosfera
-
-            // [2] núcleo: planeta menor da COR OPOSTA (matéria vinda do outro mundo)
-            const core = makeEarthPoints(coreColorHex, CORE_RADIUS);
-            core.visible = false;
-            core.scale.setScalar(0.001);
-            g.add(core);
-
-            // [3] atmosfera do núcleo
-            const coreAtmo = createAtmosphere(8, CORE_RADIUS-4, 700, coreColorHex);
-            coreAtmo.visible = false;
-            coreAtmo.scale.setScalar(0.001);
-            g.add(coreAtmo);
-
-            return g;
-        }
-
-        // ── SISTEMA DE PARTÍCULAS DA CONEXÃO (o "sifão") ───────────────────
-        const CONN_COUNT = 20000;
-        const connGeo = new THREE.BufferGeometry();
-        const connPos = new Float32Array(CONN_COUNT*3);
-        const connCol = new Float32Array(CONN_COUNT*3);
-        const connDir = []; // direção fixa por partícula (de onde sai na esfera)
-        const connPhase = new Float32Array(CONN_COUNT);
-        const connFwd   = new Uint8Array(CONN_COUNT); // 1 = c1->c2, 0 = c2->c1
-        for (let i=0;i<CONN_COUNT;i++){
-            const y = 2*Math.random()-1, phi=Math.acos(y), th=2*Math.PI*Math.random();
-            const s = Math.sin(phi);
-            connDir.push(new THREE.Vector3(s*Math.cos(th), y, s*Math.sin(th)));
-            connPhase[i] = Math.random();
-            connFwd[i]   = (i % 2);            // metade em cada sentido
-        }
-        connGeo.setAttribute('position', new THREE.BufferAttribute(connPos, 3));
-        connGeo.setAttribute('color',    new THREE.BufferAttribute(connCol, 3));
-        const connMat = new THREE.PointsMaterial({
-            size: 2.2, map: dustTexture, vertexColors: true,
-            blending: THREE.AdditiveBlending, depthWrite: false,
-            transparent: true, opacity: 0.95
+        const criarAlvo = () => new THREE.WebGLMultipleRenderTargets(PARTICULAS_LARG, PARTICULAS_ALT, 2, {
+            type: THREE.FloatType, format: THREE.RGBAFormat,
+            minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+            depthBuffer: false, stencilBuffer: false, generateMipmaps: false
         });
-        const connection = new THREE.Points(connGeo, connMat);
-        connection.frustumCulled = false;
-        connection.visible = false;
-        scene.add(connection);
 
-        // Buffers reaproveitados (evita alocar por frame)
-        const _c1 = new THREE.Vector3(), _c2 = new THREE.Vector3();
-        const _p1 = new THREE.Vector3(), _p2 = new THREE.Vector3();
-        const _straight = new THREE.Vector3(), _axis = new THREE.Vector3(), _pos = new THREE.Vector3();
-        const _colA = new THREE.Color(), _colB = new THREE.Color(), _col = new THREE.Color();
-        // temporários da física de balanço
-        const _wv = new THREE.Vector3(), _tmp = new THREE.Vector3();
-        const _localDrag = new THREE.Vector3(), _wl = new THREE.Vector3();
-        const _invQ = new THREE.Quaternion(), _mq = new THREE.Quaternion();
+        const suave = (a, b, x) => { x = Math.min(1, Math.max(0, (x - a) / (b - a))); return x * x * (3 - 2 * x); };
 
-        function updateConnection(orbA, orbB, progress, time, colorA, colorB) {
-            _c1.copy(orbA.position);
-            _c2.copy(orbB.position);
-            _colA.set(colorA); _colB.set(colorB);
-
-            const flowSpeed = 0.18;
-            for (let i = 0; i < CONN_COUNT; i++) {
-                const dir = connDir[i];
-                let u = connPhase[i] + time * flowSpeed;
-                u = u - Math.floor(u);
-
-                // fwd = c1→c2 (cor A, ex: verde indo ao núcleo vermelho)
-                // !fwd = c2→c1 (cor B, ex: vermelho indo ao núcleo verde)
-                const fwd = connFwd[i] === 1;
-
-                // pp: 0 = saída (casca de origem), 1 = chegada (núcleo de destino)
-                const pp = u;
-
-                // Endpoints: casca da origem → núcleo do destino
-                if (fwd) {
-                    _p1.copy(_c1).addScaledVector(dir, RADIUS);       // casca de orbA
-                    _p2.copy(_c2).addScaledVector(dir, CORE_RADIUS);  // núcleo de orbB
-                } else {
-                    _p1.copy(_c2).addScaledVector(dir, RADIUS);       // casca de orbB
-                    _p2.copy(_c1).addScaledVector(dir, CORE_RADIUS);  // núcleo de orbA
-                }
-
-                // Straight = interpolação linear entre os dois endpoints
-                _straight.copy(_p1).lerp(_p2, pp);
-
-                // Axis = interpolação entre os centros, na mesma direção de viagem
-                const srcC = fwd ? _c1 : _c2;
-                const dstC = fwd ? _c2 : _c1;
-                _axis.copy(srcC).lerp(dstC, pp);
-
-                // Pinch cria o afunilamento no meio (ampulheta) — mais aberto nas extremidades
-                const pinch = 1.0 - 0.82 * Math.sin(pp * Math.PI);
-                _pos.copy(_straight).sub(_axis).multiplyScalar(pinch).add(_axis);
-
-                // Fade-in ao emergir da casca da esfera de origem; visível até o núcleo
-                const dSrc = _pos.distanceTo(srcC);
-                const fSrc = THREE.MathUtils.smoothstep(dSrc, RADIUS - 4, RADIUS + 24);
-
-                // Cintilação
-                const tw = 0.55 + 0.45 * Math.sin(u * 20.0 + connPhase[i] * 28.0);
-                const a  = fSrc * progress * tw;
-
-                connPos[i*3]   = _pos.x;
-                connPos[i*3+1] = _pos.y;
-                connPos[i*3+2] = _pos.z;
-
-                // Cor da origem mantida em TODO o trajeto (verde chega verde ao núcleo vermelho)
-                _col.copy(fwd ? _colA : _colB).multiplyScalar(a);
-                connCol[i*3]   = _col.r;
-                connCol[i*3+1] = _col.g;
-                connCol[i*3+2] = _col.b;
+        // Quanto do ciclo (em voltas) os filamentos já percorreram "seg" segundos depois de
+        // a conexão começar: correm até a outra orbe, enchem o núcleo e seguem no ritmo normal.
+        function avancoDaPonte(seg) {
+            const viagem = CHEGA - SAI, morada = 1 - CHEGA, ritmo = morada / FORMACAO;
+            if (seg < TENTACULO) {
+                const fim = Math.min(ritmo, viagem / TENTACULO), inicio = 2 * viagem / TENTACULO - fim;
+                return inicio * seg + (fim - inicio) / (2 * TENTACULO) * seg * seg;   // sai rápido e chega já no ritmo
             }
-            connGeo.attributes.position.needsUpdate = true;
-            connGeo.attributes.color.needsUpdate = true;
+            const cheio = seg - TENTACULO;
+            return cheio < FORMACAO ? viagem + ritmo * cheio : viagem + morada + (cheio - FORMACAO) / CICLO;
         }
 
-        // ── LOOP PRINCIPAL ─────────────────────────────────────────────────
-        function animate() {
-            requestAnimationFrame(animate);
-            updateStatus();
+        class Orbe {
+            constructor(slot) {
+                const modelo = ORBES[slot % ORBES.length];
+                this.slot   = slot;
+                this.cor    = modelo.cor;
+                this.escala = modelo.raio;
+                this.centro = new THREE.Vector3();
+                this.eixo   = new THREE.Vector3(1, 0, 0);
+                this.raio   = 0;
+                this.par    = null;          // id do orbe para onde este escoa
+                this.ligadoEm = 0;           // quando essa conexão começou (relógio comum às janelas)
+                this.idade  = 0;
+                this.ligadoHa = 0;
+                this.calma  = 0;             // conectado, o orbe se aquieta aos poucos
+                this.vida   = 1;             // cai a 0 quando a janela dele fecha
+                this.reinicia = true;
+                this.linhas = 0;
+                this.alvos  = [criarAlvo(), criarAlvo()];
+                const padrao = new THREE.Vector3(3.1 + slot * 9.7, 7.7 + slot * 5.3, 1.3 + slot * 12.1);
 
-            const time = Date.now() * 0.001;
-
-            // câmera mapeada para o espaço da tela (multi-janela)
-            camera.position.x = window.screenX + innerWidth/2;
-            camera.position.y = -(window.screenY + innerHeight/2);
-            camera.position.z = (innerHeight/2) / Math.tan(THREE.MathUtils.degToRad(22.5));
-
-            if (!continentDirs) { composer.render(); return; } // espera a textura
-
-            const wins = getWins();
-            const connected = wins.length >= 2;
-            let connectionElapsed = 0;
-            if (connected)
-                connectionElapsed = (Date.now() - Math.max(wins[0].birth, wins[1].birth)) / 1000;
-
-            // remove mundos de janelas que sumiram
-            for (const id in orbs)
-                if (!wins.find(w => w.id === id)) { scene.remove(orbs[id]); delete orbs[id]; }
-
-            wins.forEach((w, idx) => {
-                const colorHex     = COLORS[idx % COLORS.length];
-                const coreColorHex = COLORS[(idx + 1) % COLORS.length]; // cor do OUTRO mundo
-                if (!orbs[w.id]) { orbs[w.id] = createOrb(colorHex, coreColorHex); scene.add(orbs[w.id]); }
-                const group = orbs[w.id];
-
-                // mantém as cores coerentes mesmo se a ordem mudar
-                group.children[0].material.color.set(colorHex);
-                group.children[1].material.color.set(colorHex);
-                group.children[2].material.color.set(coreColorHex);
-                group.children[3].material.color.set(coreColorHex);
-                // ── posição com inércia (mantém o orbe centrado na janela) ──
-                // Guarda o passo deste frame (quanto o orbe andou na tela) = velocidade.
-                if (!group.userData.p) group.userData.p = new THREE.Vector3(w.x, -w.y, 0);
-                const cur = group.userData.p;
-                const _px = cur.x, _py = cur.y;
-                cur.x += (w.x  - cur.x)*0.12;
-                cur.y += (-w.y - cur.y)*0.12;
-                group.position.copy(cur);
-                const sdx = cur.x - _px, sdy = cur.y - _py; // velocidade do orbe (mundo)
-
-                // rotação do planeta
-                group.rotation.set(0.35, time*0.18, 0);
-
-                // ── MOLA VETORIAL DE BALANÇO (W) ───────────────────────────
-                // W é a "energia de balanço". A velocidade da janela dá um IMPULSO
-                // em W, e uma mola fraca o traz de volta ao repouso BEM devagar,
-                // com amortecimento alto → a esfera estica e fica tremendo por
-                // vários segundos. É o que controla quão DEMORADO é o efeito.
-                //   WSTIFF ↓ = retorno mais lento (oscila mais devagar)
-                //   WDAMP  → perto de 1 = treme por MUITO mais tempo
-                //   VGAIN  = força do impulso (o quanto a velocidade vira deformação)
-                //   WCLAMP = limite da deformação (evita explodir)
-                const WSTIFF = 0.004, WDAMP = 0.985, VGAIN = 0.45, WCLAMP = 82;
-                if (!group.userData.W){ group.userData.W = new THREE.Vector3(); group.userData.Wv = new THREE.Vector3(); }
-                const Wv = group.userData.Wv, Wvec = group.userData.W;
-                // velocidade da janela no espaço LOCAL do grupo (que gira)
-                _invQ.copy(group.quaternion).invert();
-                _wv.set(sdx, sdy, 0).applyQuaternion(_invQ);
-                // impulso pela velocidade + mola lenta de volta a 0 + amortecimento alto
-                Wv.addScaledVector(_wv, VGAIN);     // chute do movimento
-                Wv.addScaledVector(Wvec, -WSTIFF);  // mola fraca puxando ao repouso
-                Wv.multiplyScalar(WDAMP);           // amortecimento (alto = demora)
-                Wvec.add(Wv);
-                Wvec.clampLength(0, WCLAMP);
-
-                // casca: deforma de acordo com a posição de cada partícula no eixo W
-                updateShellElastic(group.children[0], Wvec, 1.0);
-                updateAtmosphere(group.children[1], Wvec);
-
-                // núcleo da cor oposta cresce quando os mundos estão conectados,
-                // indicando a troca/acúmulo de partículas vindas do outro mundo
-                const core = group.children[2];
-                const coreAtmo = group.children[3];
-                if (connected) {
-                    // núcleo começa a aparecer após 1 s de conexão e leva 3.5 s para crescer totalmente
-                    const cp = Math.max(0, Math.min(1, (connectionElapsed - 1.0) / 3.5));
-                    const ep = 1 - Math.pow(1 - cp, 3);          // ease-out suave
-                    const s  = Math.max(0.001, ep);
-                    core.visible = true;     core.scale.setScalar(s);     core.rotation.y = -time*0.4;
-                    updateShellElastic(core, Wvec, 0.7);
-                    coreAtmo.visible = true; coreAtmo.scale.setScalar(s);
-                    updateAtmosphere(coreAtmo, Wvec);
-                } else {
-                    core.visible = false;     core.scale.setScalar(0.001);
-                    coreAtmo.visible = false; coreAtmo.scale.setScalar(0.001);
-                }
-            });
-
-            // ── O SIFÃO: partículas fluindo entre os dois mundos ───────────
-            if (connected && orbs[wins[0].id] && orbs[wins[1].id]) {
-                const progress = Math.max(0.02, Math.min(1, connectionElapsed / 1.5));
-                updateConnection(
-                    orbs[wins[0].id], orbs[wins[1].id],
-                    progress, time,
-                    COLORS[0], COLORS[1]
-                );
-                connection.visible = true;
-            } else {
-                connection.visible = false;
+                this.sim = new THREE.RawShaderMaterial({
+                    glslVersion: THREE.GLSL3, vertexShader: SIM_VERT, fragmentShader: SIM_FRAG,
+                    depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+                    uniforms: {
+                        tPos: { value: null }, tVel: { value: null }, tSemente: { value: tSemente },
+                        uDt: { value: 0 }, uTempo: { value: 0 }, uLinhasNovas: { value: 0 }, uReinicia: { value: 1 },
+                        uA: { value: this.centro }, uEixo: { value: this.eixo }, uPadrao: { value: padrao },
+                        uDist: { value: 1 }, uRa: { value: 1 }, uRb: { value: 1 },
+                        uLigado: { value: 0 }, uCalma: { value: 0 }, uFase: { value: 0 }, uAvanco: { value: 0 },
+                        uNucleo: { value: 1 }, uCobre: { value: 1 }, uMolde: { value: 1 },
+                        uSeda: { value: modelo.seda }, uRecheio: { value: modelo.recheio }, uFios: { value: modelo.fios },
+                        uRitmo: { value: VELOCIDADE }
+                    }
+                });
+                this.mat = new THREE.RawShaderMaterial({
+                    glslVersion: THREE.GLSL3, vertexShader: PONTO_VERT, fragmentShader: PONTO_FRAG,
+                    depthTest: false, depthWrite: false, transparent: true,
+                    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
+                    blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+                    uniforms: {
+                        tPos: { value: null }, tVel: { value: null },
+                        uA: { value: this.centro }, uPadrao: { value: padrao },
+                        uRa: { value: 1 }, uGanho: { value: 0 }, uTempo: { value: 0 }, uDpr: { value: 1 },
+                        uSeda: { value: modelo.seda },
+                        uRitmo: { value: VELOCIDADE }, uLuzCentro: { value: LUZ_CENTRO * modelo.luz },
+                        uFaiscas: { value: 350 / (PARTICULAS_LARG * PARTICULAS_ALT) },
+                        uLarg: { value: PARTICULAS_LARG }, uCor: { value: new THREE.Vector3(...modelo.cor) }
+                    }
+                });
+                // A geometria é vazia: o shader busca cada posição na textura pelo gl_VertexID
+                this.geo = new THREE.BufferGeometry();
+                this.geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Infinity);
+                this.pontos = new THREE.Points(this.geo, this.mat);
+                this.pontos.frustumCulled = false;
+                scene.add(this.pontos);
             }
 
+            passo(dt, tempo, linhas, parceiro) {
+                const u = this.sim.uniforms;
+                if (parceiro) {
+                    const dx = parceiro.centro.x - this.centro.x, dy = parceiro.centro.y - this.centro.y;
+                    const dist = Math.hypot(dx, dy);
+                    // com os orbes quase concêntricos a direção perde o sentido: segura a última
+                    if (dist > 1) {
+                        const f = this.ligadoHa === 0 ? 1 : suave(4, 0.35 * this.raio, dist);
+                        this.eixo.x += (dx / dist - this.eixo.x) * f;
+                        this.eixo.y += (dy / dist - this.eixo.y) * f;
+                        if (this.eixo.lengthSq() < 1e-4) this.eixo.set(dx / dist, dy / dist, 0);
+                        this.eixo.normalize();
+                    }
+                    u.uDist.value = dist;
+                    u.uRb.value = parceiro.raio;
+                    this.ligadoHa += dt;
+                } else this.ligadoHa = 0;
+
+                u.uLigado.value  = parceiro ? 1 : 0;
+                const seg    = parceiro ? Math.max(0, (Date.now() - this.ligadoEm) / 1000 - 0.6) : 0;   // espera a orbe nova surgir
+                const avanco = avancoDaPonte(seg);
+                const cheio  = Math.min(1, Math.max(0, (avanco - (CHEGA - SAI)) / (1 - CHEGA)));        // 0 = ninguém chegou … 1 = completo
+                u.uAvanco.value = avanco;
+                u.uFase.value   = (tempo / CICLO + avanco - seg / CICLO) % 1;
+                const inicial = NUCLEO_INICIAL * (0.85 + 0.15 * suave(0, TENTACULO, seg));              // já surge crescendo de leve
+                u.uNucleo.value = inicial + (1 - inicial) * Math.pow(cheio, 0.8);
+                u.uMolde.value  = 0.16 + 0.84 * suave(0.10, 0.85, cheio);
+                u.uCobre.value  = 0.35 + 0.65 * suave(0, 0.75, cheio);
+                this.calma += ((parceiro ? 1 : 0) - this.calma) * (1 - Math.exp(-dt * 1.2));
+                u.uCalma.value = this.calma;
+                u.uDt.value = dt;
+                u.uTempo.value = tempo;
+                u.uRa.value = this.raio;
+                u.uReinicia.value = this.reinicia ? 1 : 0;
+                u.uLinhasNovas.value = this.linhas;     // linhas recém-ativadas nascem no lugar certo
+                const [de, para] = this.alvos;
+                u.tPos.value = de.texture[0];
+                u.tVel.value = de.texture[1];
+                para.viewport.set(0, 0, PARTICULAS_LARG, linhas);
+                simQuad.material = this.sim;
+                renderer.setRenderTarget(para);
+                renderer.render(simScene, simCamera);
+                this.alvos.reverse();
+                this.reinicia = false;
+                this.linhas = linhas;
+
+                const m = this.mat.uniforms, n = PARTICULAS_LARG * linhas, r = this.raio * dpr();
+                m.tPos.value = para.texture[0];
+                m.tVel.value = para.texture[1];
+                m.uRa.value = this.raio;
+                m.uTempo.value = tempo;
+                m.uDpr.value = dpr();
+                // luz por partícula ∝ área/quantidade: o brilho não muda com o tamanho nem com a qualidade
+                m.uGanho.value = BRILHO * (1 + 0.3 * this.calma) * r * r / n;
+                acabamento.uniforms.uGrao.value = m.uGanho.value;
+                this.pontos.visible = this.vida > 0.002;
+                const surge = suave(0, 0.8, this.idade) * this.vida;
+                m.uCor.value.fromArray(this.cor).multiplyScalar(surge);
+                this.geo.setDrawRange(0, n);
+            }
+
+            descartar() {
+                scene.remove(this.pontos);
+                this.alvos.forEach(a => a.dispose());
+                this.sim.dispose(); this.mat.dispose(); this.geo.dispose();
+            }
+        }
+
+        // ═══ QUALIDADE AUTOMÁTICA ══════════════════════════════════════════
+        // Se o quadro demora, simula e desenha menos partículas; com folga, volta a
+        // subir. Se cortar não adiantou (ex.: economia de energia travando em 30 fps),
+        // o gargalo não é aqui: devolve a qualidade e espera cada vez mais para retentar.
+        const MINIMO = 0.12;
+        const ql = { atual: 1, teto: 1, ms: [], desde: 0, antes: null, pausa: 30000 };
+        const medirDesde = quando => { ql.desde = quando; ql.ms.length = 0; };
+        function regularQualidade(ms, agora, voltou) {
+            if (!ql.desde) return medirDesde(agora + 1500);          // a partida é sempre lenta: não conta
+            if (voltou) return medirDesde(agora);                    // a janela estava coberta: também não
+            if (ms > 1500) {                                         // sem aceleração de vídeo: corta já
+                ql.atual = Math.max(MINIMO, ql.atual * 0.35);
+                return medirDesde(agora);
+            }
+            const t = agora - ql.desde;
+            if (t < 400) return;                                     // pausa, ou o tranco logo após cada troca
+            ql.ms.push(ms);
+            if (t < 1600) return;
+            const tipico = ql.ms.sort((a, b) => a - b)[ql.ms.length >> 1];   // mediana: ignora engasgos
+            let espera = 0;
+            if (ql.antes && tipico > ql.antes.tipico * 0.92) {
+                ql.atual = ql.teto = ql.antes.atual;
+                ql.antes = null;
+                espera = ql.pausa;
+                ql.pausa *= 4;
+            } else if (tipico > 24 && ql.atual > MINIMO) {
+                ql.antes = { tipico, atual: ql.atual };
+                ql.teto  = Math.max(MINIMO, ql.atual * 0.9);
+                ql.atual = Math.max(MINIMO, ql.atual * Math.min(0.65, Math.max(0.35, 20 / tipico)));
+            } else {
+                ql.antes = null;
+                if (tipico < 18) ql.atual = Math.min(ql.teto, ql.atual * 1.1);
+            }
+            medirDesde(agora + espera);
+        }
+
+        // ═══ LOOP PRINCIPAL ════════════════════════════════════════════════
+        const orbes = new Map();       // id da janela → Orbe
+        let ultimo = performance.now(), voltou = false;
+        document.addEventListener('visibilitychange', () => { voltou = true; });
+
+        function animate(agora) {
+            requestAnimationFrame(animate);
+            const ms = agora - ultimo;  ultimo = agora;
+            if (ms <= 0) return;
+            const dt = Math.min(ms / 1000, 1 / 24);
+            regularQualidade(ms, agora, voltou);
+            const reiniciar = voltou || ms > 1500;      // nada de assistir às partículas correndo atrás do atraso
+            voltou = false;
+
+            const janelas = lerJanelas();
+            negociar(janelas);
+            publicar();
+            const tempo = (Date.now() - eu.epoca) / 1000;
+
+            const c = centroNaTela();
+            camera.position.set(c.x, -c.y, 0);
+
+            // ── orbes acompanham as janelas vivas ──────────────────────────
+            const vivas = janelas.filter(w => w.slot >= 0);
+            for (const w of vivas) {
+                let o = orbes.get(w.id);
+                if (o && o.slot !== w.slot) { o.descartar(); orbes.delete(w.id); o = null; }
+                if (!o) { o = new Orbe(w.slot); orbes.set(w.id, o); }
+                const x = w.id === eu.id ? c.x : w.x, y = w.id === eu.id ? c.y : w.y;
+                o.centro.set(x, -y, 0);
+                const r = w.r * o.escala;
+                o.raio = o.raio ? o.raio + (r - o.raio) * (1 - Math.exp(-dt * 8)) : r;
+                if (reiniciar) o.reinicia = true;
+            }
+            for (const [id, o] of orbes) {
+                const viva = vivas.some(w => w.id === id);
+                o.idade += dt;
+                o.vida = viva ? Math.min(1, o.vida + dt * 3) : o.vida - dt * 2.8;
+                if (o.vida <= 0) { o.descartar(); orbes.delete(id); }
+            }
+
+            // ── cada orbe escoa para o próximo, em anel ────────────────────
+            // Com duas janelas dá exatamente o vídeo: um dentro do outro, nos dois sentidos.
+            const altura = PARTICULAS_ALT * ql.atual * Math.min(1, 2 / Math.max(1, orbes.size));
+            const linhas = Math.max(32, Math.round(altura));
+            vivas.forEach((w, i) => {
+                const prox = vivas.length > 1 ? vivas[(i + 1) % vivas.length] : null;
+                const o = orbes.get(w.id), par = prox ? prox.id : null;
+                if (par === o.par) return;
+                // Viu o par surgir: a conexão começa agora. Chegou depois (acabou de abrir ou
+                // estava coberta): entra no ponto em que ela já está nas outras janelas.
+                o.ligadoEm = !prox ? 0 : o.linhas === 0 || reiniciar ? Math.max(w.birth, prox.birth) : Date.now();
+                o.par = par;
+            });
+            // (um orbe que está sumindo guarda o par, e com ele a forma, até apagar;
+            //  o que ficou perde o par na hora e recolhe a ponte)
+            for (const o of orbes.values()) o.passo(dt, tempo, linhas, orbes.get(o.par) || null);
+
+            renderer.setRenderTarget(null);
             composer.render();
         }
-
-        animate();
+        requestAnimationFrame(animate);
 
         window.addEventListener('resize', () => {
+            ajuste.x = ajuste.y = null;
+            renderer.setPixelRatio(dpr());
             renderer.setSize(innerWidth, innerHeight);
-            camera.aspect = innerWidth/innerHeight;
-            camera.updateProjectionMatrix();
+            composer.setPixelRatio(dpr());
             composer.setSize(innerWidth, innerHeight);
+            ajustarCamera();
         });
     </script>
 </body>
