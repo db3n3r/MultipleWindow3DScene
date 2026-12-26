@@ -11,9 +11,11 @@
   <img alt="HTML5" src="https://img.shields.io/badge/html5-%23E34F26.svg?style=for-the-badge&logo=html5&logoColor=white">
 </p>
 
+
 <div align="center">
-  <img width="100%" src="https://github.com/user-attachments/assets/4b1254c8-e47b-42c8-866b-dd6fba4067a7" alt="Demonstração do Projeto Multi-Janelas com Three.js" />
+  <img width="40%" src="https://github.com/user-attachments/assets/d9695461-b665-4a45-96f4-805b0dab2907" alt="Demonstração do Projeto Multi-Janelas com Three.js" />
 </div>
+
 
 <br>
 
