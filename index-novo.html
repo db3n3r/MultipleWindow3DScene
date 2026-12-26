@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multi-Window 3D - Orbes Entrelaçados</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #0d0c13; }
+        canvas { display: block; }
+        #aviso { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px;
+                 color: #9fb8ab; font: 16px/1.5 system-ui, sans-serif; text-align: center; }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+        // Recriação do efeito de janelas entrelaçadas de Bjørn Staal
+        // (referência: youtube.com/watch?v=4LwHH3r2qNY). Abra este arquivo em duas
+        // janelas do navegador e arraste uma em volta da outra.
+
+        // ═══ AJUSTES ═══════════════════════════════════════════════════════
+        const PARTICULAS_LARG = 1024;      // partículas por orbe = LARG × ALT (textura na GPU)
+        const PARTICULAS_ALT  = 1024;      // a quantidade cai sozinha se a placa não acompanhar
+
+        // Uma cor por janela. As duas primeiras são as do vídeo; as outras só
+        // aparecem se você abrir uma 3ª/4ª janela. "raio" é relativo ao orbe verde;
+        // "seda" alta = filamentos nítidos, baixa = casca mais esfumaçada;
+        // "recheio" = quanto o núcleo é cheio (0 = só o contorno).
+        const ORBES = [
+            { cor: [0.26, 1.00, 0.53], raio: 1.00, seda: 5.2, recheio: 0.12 },   // verde-esmeralda
+            { cor: [1.00, 0.05, 0.19], raio: 0.90, seda: 3.2, recheio: 0.60 },   // carmim
+            { cor: [0.20, 0.50, 1.00], raio: 0.95, seda: 5.2, recheio: 0.12 },   // azul
+            { cor: [1.00, 0.55, 0.14], raio: 0.90, seda: 3.8, recheio: 0.50 }    // âmbar
+        ];
+        const FUNDO      = [13/255, 12/255, 19/255];
+        const RAIO_TELA  = 0.121;   // raio do orbe em relação à largura do monitor
+        const RAIO_JANELA= 0.37;    // …mas nunca maior que isto × o menor lado da janela
+        const BRILHO     = 0.50;    // luz de cada orbe
+        const GLOW       = 0.22;    // halo suave (bloom)
+        const NITIDEZ    = 1.0;     // reforço dos filamentos: 0 = nenhum, 1 = nítido, 2 = bem marcado
+
+        // ═══ SINCRONIZAÇÃO ENTRE JANELAS (localStorage) ════════════════════
+        const PREFIXO = 'orbe_';
+        const VALIDADE = 3000;      // ms sem sinal até considerar que a janela morreu
+        const eu = {
+            id: Date.now() + '_' + Math.random().toString(36).substring(2, 8),
+            birth: Date.now(),
+            epoca: Date.now(),      // relógio comum: mantém o desenho igual em todas as janelas
+            slot: -1                // qual entrada de ORBES esta janela usa
+        };
+        let fechando = false;
+
+        // Onde está o centro da ÁREA DE CONTEÚDO na tela. O evento do mouse dá o
+        // deslocamento exato (barra de abas, favoritos…); sem ele, estimamos.
+        const ajuste = { x: null, y: null };
+        window.addEventListener('mousemove', e => {
+            const x = e.screenX - e.clientX - window.screenX;
+            const y = e.screenY - e.clientY - window.screenY;
+            if (x < -40 || x > 600 || y < -40 || y > 600) return;
+            // tolerância de 2px: com escala de 125%/150% o arredondamento oscila
+            if (ajuste.x === null || Math.abs(x - ajuste.x) > 2) ajuste.x = x;
+            if (ajuste.y === null || Math.abs(y - ajuste.y) > 2) ajuste.y = y;
+        });
+        function centroNaTela() {
+            const borda = Math.max(0, (outerWidth - innerWidth) / 2);
+            const ox = ajuste.x ?? borda;
+            const oy = ajuste.y ?? Math.max(0, outerHeight - innerHeight - borda);
+            return { x: screenX + ox + innerWidth / 2, y: screenY + oy + innerHeight / 2 };
+        }
+        function raioDesejado() {
+            const largura = Math.min(screen.width, screen.height * 16 / 9);
+            return Math.min(largura * RAIO_TELA, Math.min(innerWidth, innerHeight) * RAIO_JANELA);
+        }
+
+        // Grava a cada quadro enquanto a janela se move; parada, só um sinal de vida.
+        let ultimaMsg = '', enviadaEm = 0;
+        function publicar() {
+            if (fechando) return;
+            // o Windows joga janelas minimizadas para -32000: sem lugar na tela, sem orbe
+            if (screenX < -30000 || screenY < -30000) { retirar(); return; }
+            const c = centroNaTela(), agora = Date.now();
+            const dados = { ...eu, x: c.x, y: c.y, r: raioDesejado() };
+            const msg = JSON.stringify(dados);
+            if (msg === ultimaMsg && agora - enviadaEm < 300) return;
+            ultimaMsg = msg; enviadaEm = agora;
+            localStorage.setItem(PREFIXO + eu.id, JSON.stringify({ ...dados, time: agora }));
+        }
+        function retirar() { ultimaMsg = ''; localStorage.removeItem(PREFIXO + eu.id); }
+
+        function lerJanelas() {
+            const lista = [], agora = Date.now();
+            for (let i = localStorage.length - 1; i >= 0; i--) {
+                const k = localStorage.key(i);
+                if (!k || !k.startsWith(PREFIXO)) continue;
+                try {
+                    const d = JSON.parse(localStorage.getItem(k));
+                    if (agora - d.time < VALIDADE) lista.push(d);
+                    else localStorage.removeItem(k);
+                } catch (e) { localStorage.removeItem(k); }
+            }
+            return lista.sort((a, b) => a.birth - b.birth || a.id.localeCompare(b.id));
+        }
+
+        // Escolhe a primeira cor livre e a mantém: fechar a janela verde não
+        // repinta a vermelha. Em empate, quem nasceu depois troca.
+        function negociar(janelas) {
+            const outras = janelas.filter(w => w.id !== eu.id);
+            for (const w of outras) eu.epoca = Math.min(eu.epoca, w.epoca);
+            const antes = w => w.birth < eu.birth || (w.birth === eu.birth && w.id < eu.id);
+            if (eu.slot < 0 || outras.some(w => w.slot === eu.slot && antes(w))) {
+                const usados = new Set(outras.map(w => w.slot));
+                eu.slot = 0;
+                while (usados.has(eu.slot)) eu.slot++;
+            }
+        }
+
+        negociar(lerJanelas());
+        publicar();
+
+        // Quando uma janela fica totalmente coberta por outra, o navegador pausa o
+        // requestAnimationFrame dela. O worker continua "batendo o coração", então
+        // empilhar as janelas (como no vídeo) não desfaz a conexão.
+        const bater = () => setInterval(publicar, 400);
+        try {
+            const w = new Worker(URL.createObjectURL(
+                new Blob(['setInterval(() => postMessage(0), 400)'], { type: 'text/javascript' })));
+            w.onmessage = publicar;
+            w.onerror = bater;
+        } catch (e) { bater(); }
+
+        const sair = () => { fechando = true; retirar(); };
+        window.addEventListener('beforeunload', sair);
+        window.addEventListener('pagehide', sair);
+        window.addEventListener('pageshow', () => { fechando = false; });
+
+        // ═══ RENDERER / CÂMERA ═════════════════════════════════════════════
+        // Câmera ortográfica em pixels de tela: cada janela é um recorte do mesmo
+        // mundo, então a emenda entre elas casa exatamente.
+        const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+        const gl = renderer.getContext();
+        if (!renderer.capabilities.isWebGL2 || !gl.getExtension('EXT_color_buffer_float')) {
+            const p = document.createElement('div');
+            p.id = 'aviso';
+            p.textContent = 'Este efeito precisa de WebGL 2 com texturas float. ' +
+                            'Ative a aceleração de hardware do navegador ou atualize o driver de vídeo.';
+            document.body.appendChild(p);
+            throw new Error('WebGL2 + EXT_color_buffer_float indisponível');
+        }
+        const dpr = () => Math.min(devicePixelRatio || 1, 2);
+        renderer.setPixelRatio(dpr());
+        renderer.setSize(innerWidth, innerHeight);
+        renderer.setClearColor(0x000000, 1);
+        document.body.appendChild(renderer.domElement);
+
+        const scene  = new THREE.Scene();
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -5000, 5000);
+        function ajustarCamera() {
+            camera.left = -innerWidth / 2;  camera.right  =  innerWidth / 2;
+            camera.top  =  innerHeight / 2; camera.bottom = -innerHeight / 2;
+            camera.updateProjectionMatrix();
+        }
+        ajustarCamera();
+
+        // ═══ SHADERS ═══════════════════════════════════════════════════════
+        const GLSL_RUIDO = /* glsl */`
+            uvec3 pcg(uvec3 v) {
+                v = v * 1664525u + 1013904223u;
+                v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+                v ^= v >> 16u;
+                v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+                return v;
+            }
+            vec3 grad(uint h) { return vec3(uvec3(h, h >> 10, h >> 20) & 1023u) / 511.5 - 1.0; }
+
+            // Três canais independentes de ruído de gradiente numa só chamada (~ -0.6..0.6)
+            vec3 ruido(vec3 p) {
+                vec3 i = floor(p), f = p - i;
+                vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+                vec3 soma = vec3(0.0);
+                for (int c = 0; c < 8; c++) {
+                    ivec3 o = ivec3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
+                    uvec3 h = pcg(uvec3(ivec3(i) + o + 4096));
+                    vec3 r = f - vec3(o), w = mix(1.0 - u, u, vec3(o));
+                    soma += w.x * w.y * w.z * vec3(dot(grad(h.x), r), dot(grad(h.y), r), dot(grad(h.z), r));
+                }
+                return soma;
+            }`;
+
+        // ── FÍSICA (roda na GPU, uma vez por partícula por quadro) ─────────
+        // 1) decide ONDE a partícula deveria estar (casca → ponte → núcleo);
+        // 2) puxa a partícula até lá com uma mola amortecida.
+        // A forma vem do passo 1; o atraso ao arrastar a janela, o tremor e a
+        // névoa quando a ponte se rompe nascem sozinhos do passo 2.
+        const SIM_FRAG = /* glsl */`
+            precision highp float; precision highp int; precision highp sampler2D;
+            layout(location = 0) out vec4 saidaPos;   // xyz posição  · w etapa (0 casca … 1 núcleo)
+            layout(location = 1) out vec4 saidaVel;   // xyz velocidade · w opacidade
+            uniform sampler2D tPos, tVel, tSemente;
+            uniform float uDt, uTempo, uLinhasNovas, uReinicia;
+            uniform vec3  uA, uEixo, uPadrao;         // centro do orbe, direção do parceiro, "DNA" do desenho
+            uniform float uDist, uRa, uRb;            // distância até o parceiro e raios das cascas
+            uniform float uLigado, uAlcance, uCalma;  // conexão ativa, tentáculo (0..1), casca calma (0..1)
+            uniform float uSeda, uRecheio;
+            ${GLSL_RUIDO}
+
+            const float CICLO  = 24.0;   // s para casca → ponte → núcleo → casca
+            const float SAI    = 0.54;   // fração do ciclo na casca
+            const float CHEGA  = 0.79;   // a partir daqui a partícula mora no núcleo
+            const float NUCLEO = 0.53;   // raio do núcleo em relação à casca que o hospeda
+
+            // Raio da "membrana" ao longo do caminho: casca → cintura fina → núcleo.
+            // Os números foram ajustados às medidas da ponte no vídeo.
+            float membrana(float s) {
+                float L  = uDist / uRa;
+                float w  = 0.14 * exp(-0.32 * L);                  // cintura afina com a distância
+                float k  = max(6.0, 1.6 * L);
+                float f  = (exp(-k * s) - exp(-k)) / (1.0 - exp(-k)); // boca do funil, na casca
+                float y  = (1.0 - s) * max(L, 3.2) / 1.15;
+                float g  = exp(-y * y);                            // cone que emenda no núcleo
+                return uRa * (w + (1.0 - w) * f + (NUCLEO * uRb / uRa - w) * g);
+            }
+
+            void main() {
+                ivec2 ij = ivec2(gl_FragCoord.xy);
+                vec4 P = texelFetch(tPos, ij, 0), V = texelFetch(tVel, ij, 0), S = texelFetch(tSemente, ij, 0);
+                uvec3 hu = pcg(uvec3(ij, 17));
+                vec3 h = vec3(hu) / 4294967295.0, h2 = vec3(pcg(hu)) / 4294967295.0;
+
+                // ── etapa do ciclo ─────────────────────────────────────────
+                float u = fract(S.w + uTempo / CICLO);
+                float quer = 0.0;
+                if (uLigado > 0.5) {
+                    float v = clamp((u - SAI) / (CHEGA - SAI), 0.0, 1.0);
+                    quer = u < CHEGA ? mix(v, v * v * (3.0 - 2.0 * v), 0.55) * uAlcance : 1.0;
+                }
+
+                bool  salta = uReinicia > 0.5 || gl_FragCoord.y > uLinhasNovas;
+                float op = salta ? 0.0 : V.w, opAlvo = 1.0;
+                if (uReinicia > 0.5) op = 1.0;
+                // Trocar casca ↔ núcleo sem passar pela ponte: some aqui, reaparece lá.
+                // (Com a conexão rompida NÃO salta: volta voando e vira névoa.)
+                if (!salta && uLigado > 0.5 && abs(quer - P.w) > 0.25) {
+                    opAlvo = 0.0;
+                    if (op < 0.04) salta = true; else quer = P.w;
+                }
+                float s = quer;
+                // conexão rompida: w deixa de ser etapa e vira "memória" de quem veio da ponte
+                float volta = uLigado > 0.5 ? 0.0 : smoothstep(0.02, 0.35, P.w);
+                float etapa = uLigado > 0.5 ? s : (salta ? 0.0 : P.w * exp(-uDt * 1.1));
+                float sj = clamp(s + (h2.z - 0.5) * 0.10 * smoothstep(0.0, 0.15, s) * smoothstep(1.0, 0.85, s), 0.0, 1.0);  // borra a boca do funil
+
+                // ── a seda: dobra a esfera sobre si mesma ──────────────────
+                // Onde a superfície dobra, as partículas se acumulam numa linha
+                // brilhante (cáustica) — são esses os filamentos do vídeo.
+                vec3 dna = uPadrao + s * vec3(1.7, -0.9, 1.2);
+                vec3 d = S.xyz;
+                // Uma parte quase não se dobra: é ela que fecha o contorno fino.
+                float dobra = (h2.y < 1.05 / uSeda ? 0.22 : 1.0) * mix(1.0, 0.66, uCalma) * mix(1.0, 0.75, s);
+                vec3 q = normalize(d + 1.25 * dobra * ruido(d * 1.05 + dna + vec3(0.0, uTempo * 0.085, 0.0)));
+                q = normalize(q + 0.40 * dobra * ruido(q * 2.3 + dna.yzx - vec3(uTempo * 0.11, 0.0, 0.0)));
+                vec3 lento = ruido(q * 0.95 + dna.zxy + 5.0 + vec3(0.0, 0.0, uTempo * 0.07));
+                vec3 veu   = ruido(q * 1.75 + dna + 11.0 + vec3(uTempo * 0.10, 0.0, 0.0));
+                float solta = pow(h.x, uSeda);            // maioria ~0 (seda); poucas ~1 (fumaça)
+
+                // ── posição-alvo ───────────────────────────────────────────
+                float raio  = membrana(sj);
+                float dRaio = (membrana(min(sj + 0.01, 1.0)) - membrana(max(sj - 0.01, 0.0)))
+                            / (min(sj + 0.01, 1.0) - max(sj - 0.01, 0.0));
+                float incl  = dRaio / max(uDist, 1.0);
+                float ca    = clamp(-incl, -0.62, 0.62);
+                float ao    = dot(q, uEixo);
+                vec3  perp  = q - uEixo * ao;  perp /= max(length(perp), 1e-3);
+                vec3  anel  = ca * uEixo + sqrt(1.0 - ca * ca) * perp;
+                float anelar  = step(h2.x, smoothstep(1.4, 2.6, uDist / uRa));   // perto demais não há tubo, só esferas aninhadas
+                float naPonte = anelar * smoothstep(1.0, 0.6, abs(incl)) * (1.0 - smoothstep(0.84, 1.0, s)) * smoothstep(0.0, 0.02, s);
+                vec3  dir   = normalize(mix(q, anel, naPonte));
+
+                float dentro = mix(1.0, pow(h.z, 0.4), step(h.y, uRecheio) * smoothstep(0.8, 1.0, s));
+                float crista = max(0.0, lento.z - 0.09) * mix(1.15, 0.45, uCalma) * (1.0 - naPonte);
+                vec3  alvo = uA + uEixo * (uDist * sj)
+                           + raio * dentro * dir * (1.0 + crista * h.z * sqrt(h.z))
+                           + raio * (veu * solta * 0.55 + (h2 - 0.5) * (0.006 + 0.07 * solta));
+
+                // quem está do lado de lá não atravessa a esfera à vista: dissolve
+                float cruza = smoothstep(0.0, 0.05, s) * (1.0 - smoothstep(0.22, 0.40, s)) * smoothstep(0.35, -0.25, ao);
+                opAlvo *= 1.0 - cruza;
+                // orbes sobrepostos: quase não há caminho a percorrer, então a ponte se apaga
+                opAlvo *= mix(1.0, mix(0.10, 1.0, smoothstep(0.3, 2.4, uDist / uRa)), smoothstep(0.02, 0.15, s) * smoothstep(1.0, 0.9, s));
+                // ponta do tentáculo esmaece enquanto ele cresce
+                opAlvo *= mix(1.0 - smoothstep(0.30, 1.0, s / max(uAlcance, 1e-3)), 1.0, max(smoothstep(0.85, 1.0, uAlcance), step(CHEGA, u)));
+
+                // ── mola amortecida ────────────────────────────────────────
+                vec3 pos = P.xyz, vel = V.xyz;
+                if (salta) { pos = alvo; vel = vec3(0.0); }
+                else {
+                    // rigidez varia suavemente pela superfície: umas regiões seguem a
+                    // janela, outras ficam para trás → a casca estica em "bicos"
+                    // (conectada, a ponte segura a forma)
+                    vec3  falta = alvo - pos;
+                    float longe = min(length(falta) / uRa, 1.4);
+                    float k = mix(44.0, 90.0, uLigado) * exp(lento.x * mix(2.6, 1.5, uLigado)) * mix(1.0, 0.8, solta);
+                    // ponte rompida: cada partícula volta no seu ritmo e passa do ponto → névoa
+                    k = mix(k, 14.0 + 30.0 * h2.x, volta);
+                    k = clamp(k, 10.0, 180.0);
+                    float c = 0.86 * sqrt(k);             // < 2·√k ⇒ passa do ponto e volta
+                    vec3 ac = k * falta - c * vel;
+                    if (longe > 0.04) ac += uRa * mix(10.0, 42.0, volta) * longe * ruido(pos / uRa * 1.6 + dna + uTempo * 0.5);
+                    vel += ac * uDt;
+                    pos += vel * uDt;
+                }
+                op += (opAlvo - op) * (1.0 - exp(-uDt * 7.0));
+
+                saidaPos = vec4(pos, etapa);
+                saidaVel = vec4(vel, op);
+            }`;
+
+        const SIM_VERT = /* glsl */`
+            in vec3 position;
+            void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`;
+
+        // ── DESENHO DAS PARTÍCULAS ─────────────────────────────────────────
+        const PONTO_VERT = /* glsl */`
+            precision highp float; precision highp int; precision highp sampler2D;
+            uniform sampler2D tPos, tVel;
+            uniform mat4 projectionMatrix, viewMatrix;
+            uniform vec3 uA, uPadrao;
+            uniform float uRa, uGanho, uTempo, uDpr, uSeda, uRecheio, uFaiscas;
+            uniform int uLarg;
+            flat out float vLuz;
+            ${GLSL_RUIDO}
+            void main() {
+                ivec2 ij = ivec2(gl_VertexID % uLarg, gl_VertexID / uLarg);
+                vec4 P = texelFetch(tPos, ij, 0), V = texelFetch(tVel, ij, 0);
+                vec3 rel = (P.xyz - uA) / uRa;
+
+                // claro de um lado, quase vazio do outro — e isso vai girando devagar
+                float mancha = ruido(rel * 0.85 + uPadrao.yzx + 2.0 + vec3(0.0, uTempo * 0.06, 0.0)).x;
+                float ponte = smoothstep(0.05, 0.25, P.w) * smoothstep(1.0, 0.90, P.w);
+                float luz = V.w * uGanho * mix(mix(0.32, 1.70, smoothstep(-0.26, 0.30, mancha)), 1.25, ponte);
+                luz *= mix(1.0, 0.75 + 0.65 * uRecheio, smoothstep(0.90, 1.0, P.w));
+                luz *= 1.0 + 0.22 * clamp(rel.z, -1.0, 1.0);
+
+                // fumaça = pontos maiores e mais fracos (mesma luz total, sem granulado)
+                float solta = pow(float(pcg(uvec3(ij, 17)).x) / 4294967295.0, uSeda);
+                float tam = (2.0 + 4.5 * sqrt(solta)) * mix(1.0, uDpr, 0.5);
+                luz *= 4.0 / (tam * tam);
+
+                // faíscas: pouquíssimas partículas brilham sozinhas e piscam
+                vec3 h = vec3(pcg(uvec3(ij, 91))) / 4294967295.0;
+                if (h.x < uFaiscas) {
+                    float pisca = pow(0.5 + 0.5 * sin(uTempo * (0.6 + 2.2 * h.y) + 40.0 * h.z), 5.0);
+                    luz += V.w * uDpr * uDpr * 0.85 * pisca;
+                    tam = 2.6 * uDpr;
+                }
+                vLuz = luz;
+                gl_PointSize = tam;
+                gl_Position = luz < 1e-6 ? vec4(2.0, 2.0, 2.0, 1.0)
+                                         : projectionMatrix * viewMatrix * vec4(P.xyz, 1.0);
+            }`;
+
+        const PONTO_FRAG = /* glsl */`
+            precision highp float;
+            uniform vec3 uCor;
+            flat in float vLuz;
+            out vec4 cor;
+            void main() {
+                // distribui a luz pelos pixels vizinhos: movimento liso, sem "pular" pixel
+                vec2 d = 1.0 - abs(gl_PointCoord * 2.0 - 1.0);
+                cor = vec4(uCor * (vLuz * d.x * d.y), 1.0);
+            }`;
+
+        // ── ACABAMENTO ─────────────────────────────────────────────────────
+        // A curva exponencial por canal é o que faz o filamento denso clarear
+        // para um verde quase branco, enquanto a fumaça fica verde-escura.
+        const Acabamento = {
+            uniforms: {
+                tDiffuse: { value: null },
+                uFundo: { value: new THREE.Vector3(...FUNDO) },
+                uNitidez: { value: NITIDEZ },
+                uGrao: { value: 0.03 }                  // luz de uma única partícula (atualizada a cada quadro)
+            },
+            vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+            fragmentShader: /* glsl */`
+                uniform sampler2D tDiffuse; uniform vec3 uFundo; uniform float uNitidez, uGrao; varying vec2 vUv;
+                float maior(vec3 v) { return max(v.r, max(v.g, v.b)); }
+                void main() {
+                    // Poucas partículas por pixel = granulado; borrar tudo = imagem embaçada.
+                    // Então cada pixel decide: se o contraste com a vizinhança passa do ruído
+                    // esperado para esta quantidade de partículas, é traço de verdade (fica
+                    // nítido e reforçado); se não passa, é só grão numa folha lisa (alisa).
+                    vec2 px = 1.0 / vec2(textureSize(tDiffuse, 0));
+                    vec3 nitido = texture2D(tDiffuse, vUv).rgb, perto = vec3(0.0), media = vec3(0.0);
+                    float peso = 0.0;
+                    for (int i = 0; i < 4; i++)              // média de 3×3 (pesos 1-2-1)
+                        perto += 0.25 * texture2D(tDiffuse, vUv + (vec2(i % 2, i / 2) - 0.5) * px).rgb;
+                    for (int i = 0; i < 16; i++) {           // média de 7×7 (cada leitura cai entre 4 pixels)
+                        vec2 o = vec2(i % 4, i / 4) - 1.5;
+                        o = sign(o) * mix(vec2(0.5), vec2(2.5), step(1.0, abs(o)));
+                        float w = exp(-dot(o, o) / 6.0);
+                        media += w * texture2D(tDiffuse, vUv + o * px).rgb;
+                        peso += w;
+                    }
+                    media /= peso;
+                    float ruido  = sqrt(maior(media) * uGrao / 7.0) + 0.003;
+                    float sinal  = abs(maior(perto) - maior(media)) / ruido;
+                    float faisca = smoothstep(3.5, 7.0, maior(nitido) / (maior(media) + 0.02));
+                    vec3 folha = mix(media, perto, smoothstep(0.06, 0.30, maior(media)));
+                    vec3 fino  = mix(perto, nitido, 0.35);                              // linha contínua, sem pontilhado
+                    vec3 traco = fino + uNitidez * max(fino - media, 0.0);              // só clareia: escurecer criaria halo
+                    vec3 luz = mix(folha, traco, smoothstep(0.45, 1.6, sinal));
+                    luz = max(luz, faisca * nitido);
+
+                    vec3 c = 1.0 - exp(-luz);
+                    float m = maior(c);
+                    c = mix(c, vec3(m), 0.30 * m * m);               // o mais denso puxa para o branco
+                    c = uFundo + (1.0 - uFundo) * c;
+                    vec3 p = fract(gl_FragCoord.xyx * vec3(0.1031, 0.1030, 0.0973));
+                    p += dot(p, p.yzx + 33.33);
+                    gl_FragColor = vec4(c + (fract((p.x + p.y) * p.z) - 0.5) / 255.0, 1.0);   // evita degraus nas sombras
+                }`
+        };
+
+        const composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+        composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), GLOW, 0.55, 0.0));
+        const acabamento = new ShaderPass(Acabamento);
+        composer.addPass(acabamento);
+
+        // ═══ PARTÍCULAS ════════════════════════════════════════════════════
+        // Sementes: direção na esfera (xyz) + fase no ciclo (w), as mesmas em
+        // todas as janelas, para o desenho coincidir de um lado e do outro.
+        function criarSementes() {
+            const n = PARTICULAS_LARG * PARTICULAS_ALT, a = new Float32Array(n * 4);
+            let st = 0x9e3779b9;
+            const rnd = () => {
+                st = (st + 0x6d2b79f5) | 0;
+                let t = Math.imul(st ^ (st >>> 15), 1 | st);
+                t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+                return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+            };
+            for (let i = 0; i < n; i++) {
+                const y = 2 * rnd() - 1, th = 2 * Math.PI * rnd(), s = Math.sqrt(1 - y * y);
+                a[i*4] = s * Math.cos(th); a[i*4+1] = y; a[i*4+2] = s * Math.sin(th); a[i*4+3] = rnd();
+            }
+            const t = new THREE.DataTexture(a, PARTICULAS_LARG, PARTICULAS_ALT, THREE.RGBAFormat, THREE.FloatType);
+            t.needsUpdate = true;
+            return t;
+        }
+        const tSemente = criarSementes();
+
+        const simScene  = new THREE.Scene();
+        const simCamera = new THREE.Camera();
+        const simQuad   = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+        simQuad.frustumCulled = false;
+        simScene.add(simQuad);
+
+        const criarAlvo = () => new THREE.WebGLMultipleRenderTargets(PARTICULAS_LARG, PARTICULAS_ALT, 2, {
+            type: THREE.FloatType, format: THREE.RGBAFormat,
+            minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+            depthBuffer: false, stencilBuffer: false, generateMipmaps: false
+        });
+
+        const suave = (a, b, x) => { x = Math.min(1, Math.max(0, (x - a) / (b - a))); return x * x * (3 - 2 * x); };
+
+        class Orbe {
+            constructor(slot) {
+                const modelo = ORBES[slot % ORBES.length];
+                this.slot   = slot;
+                this.cor    = modelo.cor;
+                this.escala = modelo.raio;
+                this.centro = new THREE.Vector3();
+                this.eixo   = new THREE.Vector3(1, 0, 0);
+                this.raio   = 0;
+                this.par    = null;          // id do orbe para onde este escoa
+                this.idade  = 0;
+                this.ligadoHa = 0;
+                this.calma  = 0;             // conectado, o orbe se aquieta aos poucos
+                this.vida   = 1;             // cai a 0 quando a janela dele fecha
+                this.reinicia = true;
+                this.linhas = 0;
+                this.alvos  = [criarAlvo(), criarAlvo()];
+                const padrao = new THREE.Vector3(3.1 + slot * 9.7, 7.7 + slot * 5.3, 1.3 + slot * 12.1);
+
+                this.sim = new THREE.RawShaderMaterial({
+                    glslVersion: THREE.GLSL3, vertexShader: SIM_VERT, fragmentShader: SIM_FRAG,
+                    depthTest: false, depthWrite: false, blending: THREE.NoBlending,
+                    uniforms: {
+                        tPos: { value: null }, tVel: { value: null }, tSemente: { value: tSemente },
+                        uDt: { value: 0 }, uTempo: { value: 0 }, uLinhasNovas: { value: 0 }, uReinicia: { value: 1 },
+                        uA: { value: this.centro }, uEixo: { value: this.eixo }, uPadrao: { value: padrao },
+                        uDist: { value: 1 }, uRa: { value: 1 }, uRb: { value: 1 },
+                        uLigado: { value: 0 }, uAlcance: { value: 0 }, uCalma: { value: 0 },
+                        uSeda: { value: modelo.seda }, uRecheio: { value: modelo.recheio }
+                    }
+                });
+                this.mat = new THREE.RawShaderMaterial({
+                    glslVersion: THREE.GLSL3, vertexShader: PONTO_VERT, fragmentShader: PONTO_FRAG,
+                    depthTest: false, depthWrite: false, transparent: true,
+                    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
+                    blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor,
+                    uniforms: {
+                        tPos: { value: null }, tVel: { value: null },
+                        uA: { value: this.centro }, uPadrao: { value: padrao },
+                        uRa: { value: 1 }, uGanho: { value: 0 }, uTempo: { value: 0 }, uDpr: { value: 1 },
+                        uSeda: { value: modelo.seda }, uRecheio: { value: modelo.recheio },
+                        uFaiscas: { value: 350 / (PARTICULAS_LARG * PARTICULAS_ALT) },
+                        uLarg: { value: PARTICULAS_LARG }, uCor: { value: new THREE.Vector3(...modelo.cor) }
+                    }
+                });
+                // A geometria é vazia: o shader busca cada posição na textura pelo gl_VertexID
+                this.geo = new THREE.BufferGeometry();
+                this.geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), Infinity);
+                this.pontos = new THREE.Points(this.geo, this.mat);
+                this.pontos.frustumCulled = false;
+                scene.add(this.pontos);
+            }
+
+            passo(dt, tempo, linhas, parceiro) {
+                const u = this.sim.uniforms;
+                if (parceiro) {
+                    const dx = parceiro.centro.x - this.centro.x, dy = parceiro.centro.y - this.centro.y;
+                    const dist = Math.hypot(dx, dy);
+                    // com os orbes quase concêntricos a direção perde o sentido: segura a última
+                    if (dist > 1) {
+                        const f = this.ligadoHa === 0 ? 1 : suave(4, 0.35 * this.raio, dist);
+                        this.eixo.x += (dx / dist - this.eixo.x) * f;
+                        this.eixo.y += (dy / dist - this.eixo.y) * f;
+                        if (this.eixo.lengthSq() < 1e-4) this.eixo.set(dx / dist, dy / dist, 0);
+                        this.eixo.normalize();
+                    }
+                    u.uDist.value = dist;
+                    u.uRb.value = parceiro.raio;
+                    this.ligadoHa += dt;
+                } else this.ligadoHa = 0;
+
+                u.uLigado.value  = parceiro ? 1 : 0;
+                u.uAlcance.value = 1 - Math.pow(1 - Math.min(1, Math.max(0, this.ligadoHa - 0.1) / 2.0), 2);
+                this.calma += ((parceiro ? 1 : 0) - this.calma) * (1 - Math.exp(-dt * 1.2));
+                u.uCalma.value = this.calma;
+                u.uDt.value = dt;
+                u.uTempo.value = tempo;
+                u.uRa.value = this.raio;
+                u.uReinicia.value = this.reinicia ? 1 : 0;
+                u.uLinhasNovas.value = this.linhas;     // linhas recém-ativadas nascem no lugar certo
+                const [de, para] = this.alvos;
+                u.tPos.value = de.texture[0];
+                u.tVel.value = de.texture[1];
+                para.viewport.set(0, 0, PARTICULAS_LARG, linhas);
+                simQuad.material = this.sim;
+                renderer.setRenderTarget(para);
+                renderer.render(simScene, simCamera);
+                this.alvos.reverse();
+                this.reinicia = false;
+                this.linhas = linhas;
+
+                const m = this.mat.uniforms, n = PARTICULAS_LARG * linhas, r = this.raio * dpr();
+                m.tPos.value = para.texture[0];
+                m.tVel.value = para.texture[1];
+                m.uRa.value = this.raio;
+                m.uTempo.value = tempo;
+                m.uDpr.value = dpr();
+                // luz por partícula ∝ área/quantidade: o brilho não muda com o tamanho nem com a qualidade
+                m.uGanho.value = BRILHO * (1 + 0.3 * this.calma) * r * r / n;
+                acabamento.uniforms.uGrao.value = m.uGanho.value;
+                this.pontos.visible = this.vida > 0.002;
+                const surge = suave(0, 0.8, this.idade) * this.vida;
+                m.uCor.value.fromArray(this.cor).multiplyScalar(surge);
+                this.geo.setDrawRange(0, n);
+            }
+
+            descartar() {
+                scene.remove(this.pontos);
+                this.alvos.forEach(a => a.dispose());
+                this.sim.dispose(); this.mat.dispose(); this.geo.dispose();
+            }
+        }
+
+        // ═══ QUALIDADE AUTOMÁTICA ══════════════════════════════════════════
+        // Se o quadro demora, simula e desenha menos partículas; com folga, volta a
+        // subir. Se cortar não adiantou (ex.: economia de energia travando em 30 fps),
+        // o gargalo não é aqui: devolve a qualidade e espera cada vez mais para retentar.
+        const MINIMO = 0.12;
+        const ql = { atual: 1, teto: 1, ms: [], desde: 0, antes: null, pausa: 30000 };
+        const medirDesde = quando => { ql.desde = quando; ql.ms.length = 0; };
+        function regularQualidade(ms, agora, voltou) {
+            if (!ql.desde) return medirDesde(agora + 1500);          // a partida é sempre lenta: não conta
+            if (voltou) return medirDesde(agora);                    // a janela estava coberta: também não
+            if (ms > 1500) {                                         // sem aceleração de vídeo: corta já
+                ql.atual = Math.max(MINIMO, ql.atual * 0.35);
+                return medirDesde(agora);
+            }
+            const t = agora - ql.desde;
+            if (t < 400) return;                                     // pausa, ou o tranco logo após cada troca
+            ql.ms.push(ms);
+            if (t < 1600) return;
+            const tipico = ql.ms.sort((a, b) => a - b)[ql.ms.length >> 1];   // mediana: ignora engasgos
+            let espera = 0;
+            if (ql.antes && tipico > ql.antes.tipico * 0.92) {
+                ql.atual = ql.teto = ql.antes.atual;
+                ql.antes = null;
+                espera = ql.pausa;
+                ql.pausa *= 4;
+            } else if (tipico > 24 && ql.atual > MINIMO) {
+                ql.antes = { tipico, atual: ql.atual };
+                ql.teto  = Math.max(MINIMO, ql.atual * 0.9);
+                ql.atual = Math.max(MINIMO, ql.atual * Math.min(0.65, Math.max(0.35, 20 / tipico)));
+            } else {
+                ql.antes = null;
+                if (tipico < 18) ql.atual = Math.min(ql.teto, ql.atual * 1.1);
+            }
+            medirDesde(agora + espera);
+        }
+
+        // ═══ LOOP PRINCIPAL ════════════════════════════════════════════════
+        const orbes = new Map();       // id da janela → Orbe
+        let ultimo = performance.now(), voltou = false;
+        document.addEventListener('visibilitychange', () => { voltou = true; });
+
+        function animate(agora) {
+            requestAnimationFrame(animate);
+            const ms = agora - ultimo;  ultimo = agora;
+            if (ms <= 0) return;
+            const dt = Math.min(ms / 1000, 1 / 24);
+            regularQualidade(ms, agora, voltou);
+            const reiniciar = voltou || ms > 1500;      // nada de assistir às partículas correndo atrás do atraso
+            voltou = false;
+
+            const janelas = lerJanelas();
+            negociar(janelas);
+            publicar();
+            const tempo = (Date.now() - eu.epoca) / 1000;
+
+            const c = centroNaTela();
+            camera.position.set(c.x, -c.y, 0);
+
+            // ── orbes acompanham as janelas vivas ──────────────────────────
+            const vivas = janelas.filter(w => w.slot >= 0);
+            for (const w of vivas) {
+                let o = orbes.get(w.id);
+                if (o && o.slot !== w.slot) { o.descartar(); orbes.delete(w.id); o = null; }
+                if (!o) { o = new Orbe(w.slot); orbes.set(w.id, o); }
+                const x = w.id === eu.id ? c.x : w.x, y = w.id === eu.id ? c.y : w.y;
+                o.centro.set(x, -y, 0);
+                const r = w.r * o.escala;
+                o.raio = o.raio ? o.raio + (r - o.raio) * (1 - Math.exp(-dt * 8)) : r;
+                if (reiniciar) o.reinicia = true;
+            }
+            for (const [id, o] of orbes) {
+                const viva = vivas.some(w => w.id === id);
+                o.idade += dt;
+                o.vida = viva ? Math.min(1, o.vida + dt * 3) : o.vida - dt * 2.8;
+                if (o.vida <= 0) { o.descartar(); orbes.delete(id); }
+            }
+
+            // ── cada orbe escoa para o próximo, em anel ────────────────────
+            // Com duas janelas dá exatamente o vídeo: um dentro do outro, nos dois sentidos.
+            const altura = PARTICULAS_ALT * ql.atual * Math.min(1, 2 / Math.max(1, orbes.size));
+            const linhas = Math.max(32, Math.round(altura));
+            vivas.forEach((w, i) => {
+                const prox = vivas.length > 1 ? vivas[(i + 1) % vivas.length] : null;
+                orbes.get(w.id).par = prox ? prox.id : null;
+            });
+            // (um orbe que está sumindo guarda o par, e com ele a forma, até apagar;
+            //  o que ficou perde o par na hora e recolhe a ponte)
+            for (const o of orbes.values()) o.passo(dt, tempo, linhas, orbes.get(o.par) || null);
+
+            renderer.setRenderTarget(null);
+            composer.render();
+        }
+        requestAnimationFrame(animate);
+
+        window.addEventListener('resize', () => {
+            ajuste.x = ajuste.y = null;
+            renderer.setPixelRatio(dpr());
+            renderer.setSize(innerWidth, innerHeight);
+            composer.setPixelRatio(dpr());
+            composer.setSize(innerWidth, innerHeight);
+            ajustarCamera();
+        });
+    </script>
+</body>
+</html>
