@@ -4,66 +4,97 @@
   </a>
 </p>
 
-
 <p align="center">
-    <img alt="Three.js" src="https://img.shields.io/badge/threejs-black?style=for-the-badge&logo=three.js&logoColor=white">
+  <img alt="Three.js" src="https://img.shields.io/badge/threejs-black?style=for-the-badge&logo=three.js&logoColor=white">
   <img alt="JavaScript" src="https://img.shields.io/badge/javascript-%23323330.svg?style=for-the-badge&logo=javascript&logoColor=%23F7DF1E">
   <img alt="HTML5" src="https://img.shields.io/badge/html5-%23E34F26.svg?style=for-the-badge&logo=html5&logoColor=white">
+  <img alt="WebGL 2" src="https://img.shields.io/badge/webgl_2-%23990000.svg?style=for-the-badge&logo=webgl&logoColor=white">
 </p>
 
-<div align="center">
-<img width="100%" src="https://github.com/user-attachments/assets/5b0aad52-9628-4cdd-9321-2db44ad43cce" alt="Demonstração do Projeto Multi-Janelas com Three.js" />
-</div>
+<p align="center">
+  <img width="100%" src="https://github.com/user-attachments/assets/5b0aad52-9628-4cdd-9321-2db44ad43cce" alt="Duas janelas do navegador, cada uma com um orbe, ligadas por um tentáculo de partículas">
+</p>
 
-<br>
+Cada janela do navegador ganha um orbe de partículas. Abra duas e eles se ligam: os filamentos de um atravessam a tela e formam o núcleo do outro.
 
-Este é um experimento interativo em WebGL utilizando **Three.js** que quebra as barreiras de uma única janela de navegador. O projeto sincroniza de forma nativa o ambiente espacial entre múltiplas janelas, criando orbes cósmicas de energia volumétrica que reagem fisicamente ao movimento do seu monitor e se conectam através de um feixe de luz quando duas instâncias se encontram abertas lado a lado.
 
-## ✨ Características Principais
 
-* **Sincronização Multi-Janelas:** Utiliza as coordenadas globais da tela (`window.screenX` e `window.screenY`) aliadas ao `localStorage` para rastrear posições de diferentes janelas abertas simultaneamente no mesmo domínio.
-* **Física e Inércia Reativas:** Mover ou sacudir a janela do navegador aplica forças cinéticas (modelo de molas) nas orbes, deformando os rastros de plasma em tempo real com base na inércia vetorial.
-* **Renderização Volumétrica Complexa:**
-  * Orbes compostas por camadas de energia (Núcleo denso e Casca extrínseca).
-  * Geometria dinâmica com rastros históricos limitados que geram um efeito "orgânico", simulando plasma fluindo sobre uma fronteira restrita.
-  * Lógica avançada de visibilidade (*View Culling*): Os filamentos da casca desaparecem de forma perfeitamente cilíndrica e translúcida apenas na linha de visão da câmera em relação ao núcleo, impedindo que o brilho exterior oculte o centro, independentemente do ângulo de rotação.
-* **Conexão Interdimensional:** Quando duas janelas se detectam dentro de uma tolerância temporal rigorosa, um túnel de partículas é ativado, calculando as coordenadas espaciais reais das janelas no seu monitor físico e renderizando um feixe de conexão.
-* **Pós-Processamento (Bloom):** Efeitos intensos de neon via `UnrealBloomPass` atrelados à mistura de cor aditiva (`AdditiveBlending`), criando uma iluminação incandescente realista.
+## ✨ Características
 
-## 🚀 Como Executar
+- **Janelas sincronizadas:** a imagem continua de uma janela para a outra, como se todas mostrassem o mesmo mundo.
+- **Física em tempo real:** ao arrastar rápido, a casca do orbe estica e volta balançando.
+- **Encaixe:** com uma janela sobre a outra, um orbe entra no outro.
+- **Névoa:** ao fechar uma das janelas, a ponte se desfaz e volta para o orbe que ficou.
+- **Quatro cores:** a terceira e a quarta janela trazem os orbes azul e âmbar, e a ligação vira uma corrente.
+- **Qualidade automática:** se a placa de vídeo não acompanha, o número de partículas diminui sozinho.
 
-Por utilizar [Módulos ES (ESM)](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Modules) para carregar o pacote do Three.js via CDN, não é necessário o uso de bundlers como NPM ou Webpack. No entanto, **é obrigatório rodar a aplicação num servidor local** devido às políticas de [CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS).
+## 🚀 Como executar
 
-1. Clone este repositório:
+É um arquivo só, sem instalação e sem servidor.
+
+1. Clone o repositório, ou baixe apenas o [`index.html`](index.html):
+
    ```bash
    git clone https://github.com/db3n3r/MultipleWindow3DScene.git
    ```
-2. Inicie um servidor web local na raiz do projeto. Escolha a sua opção preferida:
-   - **VS Code:** Instale a extensão *Live Server* e clique em "Go Live".
-   - **Python:** Rode `python -m http.server`
-   - **Node.js:** Rode `npx serve` ou `npx http-server`
-3. Abra o URL fornecido pelo servidor no seu navegador (ex: `http://localhost:5500/index.html`).
-4. **O Segredo:** Redimensione a aba do navegador para um formato mais quadrado (ex: 800x800) e **duplique a janela** (atalho `Ctrl+N` ou arraste a aba para fora). Posicione as duas janelas lado a lado no seu monitor e veja a mágica acontecer.
 
-## 🧠 Arquitetura e Física (Under the Hood)
+2. Abra o `index.html` em duas **janelas** do navegador, não em duas abas.
+3. Arraste uma janela em volta da outra.
 
-- **Coordenadas de Tela:** O código lê nativamente a API `window` do navegador para derivar a angulação e o posicionamento absoluto da câmera virtual em relação ao monitor físico.
-- **Armazenamento e Sincronização:** Cada janela salva o seu UUID de inércia via `localStorage`, realizando um *broadcast* da sua existência e do seu vetor de posição para as demais janelas. Instâncias fechadas sofrem *Garbage Collection* no armazenamento após 2000ms de inatividade.
-- **Cinemática Aplicada:** Utiliza um sistema de coordenadas cartesianas limitadas a raios variáveis ($b_x, b_y, b_z$), guiadas pelo arrasto de inércia atrelado ao tempo ($t$). Isso gera os rastros flutuantes processados através de arrays tipados (`Float32Array`) para otimização de memória.
-- **Transparência Direcional:** Devido à natureza do `AdditiveBlending`, faces sobrepostas corrompiam a nitidez do núcleo da orbe. A solução foi implementar trigonometria 3D avançada: calculando o produto escalar ($\vec{v} \cdot \vec{n}$) entre os vetores de visualização e aplicando o teorema de Pitágoras em 3D, garantindo a abertura virtual do núcleo independentemente da oscilação do objeto instanciado.
+## 🧠 Como funciona
 
-## 🛠 Tecnologias Utilizadas
+- **Sem servidor.** Cada janela grava no `localStorage` a posição, o tamanho e a cor do próprio orbe, e lê os dados das outras. Um registro que para de ser atualizado perde a validade, então uma janela que travou some da cena.
+- **Um mundo só.** Todas as janelas desenham a mesma cena, medida em pixels da tela. Cada uma mostra o recorte que corresponde ao lugar onde está.
+- **Um milhão de partículas por orbe.** A física roda na placa de vídeo. A cada quadro, um shader decide onde cada partícula deveria estar (casca, ponte ou núcleo) e uma mola a puxa até lá. O balanço ao arrastar e a névoa ao fechar nascem dessa mola.
+- **O mesmo desenho em todo lugar.** As janelas dividem o mesmo relógio e as mesmas partículas iniciais, então chegam aos mesmos filamentos sem precisar trocar a posição de cada ponto.
 
-* **Linguagens:** HTML5, CSS3, Vanilla JavaScript (ES11+)
-* **Biblioteca Gráfica:** [Three.js](https://threejs.org/) (v0.160.0)
-* **Componentes Core:** `PerspectiveCamera`, `BufferGeometry`, `Line`, `Points`
-* **Post-Processing:** `EffectComposer`, `UnrealBloomPass`, `RenderPass`
+## 🎛️ Personalizar
 
-## ⭐ Apoie o Projeto
+Os ajustes ficam no bloco `AJUSTES`, no começo do script:
 
-[![Star History Chart](https://api.star-history.com/chart?repos=db3n3r/multiplewindow3dscene&type=date&legend=bottom-right)](https://www.star-history.com/?repos=db3n3r%2Fmultiplewindow3dscene&type=date&legend=bottom-right) <br>
-Se este experimento o inspirou, ajudou nos seus estudos de renderização WebGL ou de manipulação de APIs de janela do navegador, considere deixar uma **Estrela (Star)** neste repositório! Isso dá visibilidade ao projeto e incentiva a criação de novos experimentos em 3D.
+| Ajuste | Valor | O que muda |
+|---|---|---|
+| `ORBES` | 4 cores | cor, tamanho e filamentos do orbe de cada janela |
+| `BRILHO` | `0.50` | luz geral dos orbes |
+| `LUZ_CENTRO` | `1.5` | luz do núcleo |
+| `GLOW` | `0.10` | halo em volta das partes claras |
+| `NITIDEZ` | `2.5` | definição dos filamentos |
+| `VELOCIDADE` | `3.5` | ritmo dos filamentos da casca |
+| `TENTACULO` | `1.0` | segundos até os filamentos alcançarem o outro orbe |
+| `FORMACAO` | `3.0` | segundos para o núcleo se formar |
+| `NUCLEO_INICIAL` | `0.40` | tamanho com que o núcleo surge (1 = tamanho final) |
+| `RAIO_TELA` | `0.121` | raio do orbe em relação à largura do monitor |
+| `PARTICULAS_ALT` | `1024` | linhas de 1024 partículas por orbe; diminua para deixar mais leve |
+
+## 🛠 Tecnologias
+
+- **Linguagens:** HTML5, JavaScript e GLSL
+- **Biblioteca gráfica:** [Three.js](https://threejs.org) (v0.160.0)
+- **Cena:** `OrthographicCamera`, `Points`, `RawShaderMaterial` e `WebGLMultipleRenderTargets`
+- **Pós-processamento:** `EffectComposer`, `RenderPass`, `UnrealBloomPass` e um `ShaderPass` próprio
+
+## 📋 Requisitos
+
+- Navegador com WebGL 2 e aceleração de hardware ativada. Testado no Chrome, no Windows.
+- Conexão com a internet, porque o Three.js é carregado do unpkg.
+- Todas as janelas no mesmo navegador e no mesmo perfil.
+
+Em uma RTX 4060, duas janelas rodam com folga acima de 60 quadros por segundo.
+
+**Limitação conhecida:** com o DevTools encaixado embaixo da página, a posição vertical daquela janela fica errada. Abra o DevTools em janela separada.
+
+## ⭐ Apoie o projeto
+
+Se este experimento inspirou você ou ajudou nos seus estudos de WebGL, considere deixar uma **estrela** no repositório. Isso dá visibilidade ao projeto e incentiva novos experimentos em 3D.
+
+[![Gráfico de estrelas do repositório](https://api.star-history.com/chart?repos=db3n3r/multiplewindow3dscene&type=date&legend=bottom-right)](https://www.star-history.com/?repos=db3n3r%2Fmultiplewindow3dscene&type=date&legend=bottom-right)
 
 ## 📝 Licença
 
-Sinta-se à vontade para utilizar este código para estudos, testes em portfólios ou realizar um *fork*. Modifique com moderação e divirta-se a experimentar novas instâncias quânticas pelas abas do seu browser!
+Distribuído sob a licença [MIT](LICENSE). Sinta-se à vontade para usar o código em estudos e portfólios ou fazer um *fork*.
+
+## 🙌 Créditos
+
+Inspirado na demo de janelas entrelaçadas de [Bjørn Staal](https://github.com/bgstaal/multipleWindow3dScene). O código deste projeto foi escrito do zero, e a referência visual foi [este vídeo](https://www.youtube.com/watch?v=4LwHH3r2qNY).
+
+Feito por [David Bener](https://davidbener.com).
