@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://github.com/db3n3r/MultipleWindow3DScene">
-    <img src="https://readme-typing-svg.herokuapp.com/?color=5a457d&size=35&center=true&vCenter=true&width=1000&lines=MultiplasJanelas3D" alt="MultiplasJanelas3D">
+    <img src="https://readme-typing-svg.herokuapp.com/?color=ffffff&size=35&center=true&vCenter=true&width=1000&lines=MultiplasJanelas3D" alt="MultiplasJanelas3D">
   </a>
 </p>
 
