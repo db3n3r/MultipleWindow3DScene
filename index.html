@@ -59,6 +59,22 @@
         const NUCLEO_INICIAL = 0.40;  // tamanho com que a orbe do centro surge, só com a borda (1 = tamanho final)
 
         // ═══ SINCRONIZAÇÃO ENTRE JANELAS (localStorage) ════════════════════
+        function avisar(texto) {
+            const p = document.createElement('div');
+            p.id = 'aviso';
+            p.textContent = texto;
+            document.body.appendChild(p);
+        }
+        // Com cookies/dados do site bloqueados, só acessar o localStorage já lança erro.
+        try {
+            localStorage.setItem('teste_orbe', '1');
+            localStorage.removeItem('teste_orbe');
+        } catch (e) {
+            avisar('Este efeito usa o localStorage para sincronizar as janelas, mas o navegador o bloqueou. ' +
+                   'Permita cookies e dados deste site e recarregue a página.');
+            throw new Error('localStorage indisponível');
+        }
+
         const PREFIXO = 'orbe_';
         const VALIDADE = 3000;      // ms sem sinal até considerar que a janela morreu
         const eu = {
@@ -158,11 +174,8 @@
         const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
         const gl = renderer.getContext();
         if (!renderer.capabilities.isWebGL2 || !gl.getExtension('EXT_color_buffer_float')) {
-            const p = document.createElement('div');
-            p.id = 'aviso';
-            p.textContent = 'Este efeito precisa de WebGL 2 com texturas float. ' +
-                            'Ative a aceleração de hardware do navegador ou atualize o driver de vídeo.';
-            document.body.appendChild(p);
+            avisar('Este efeito precisa de WebGL 2 com texturas float. ' +
+                   'Ative a aceleração de hardware do navegador ou atualize o driver de vídeo.');
             throw new Error('WebGL2 + EXT_color_buffer_float indisponível');
         }
         const dpr = () => Math.min(devicePixelRatio || 1, 2);
